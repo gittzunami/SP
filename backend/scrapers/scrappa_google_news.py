@@ -155,111 +155,6 @@ def _normalise(raw: dict, global_pos: int, keyword: str, scraped_at: str) -> dic
     }
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  Freshness + uniqueness (Scrappa has no date-range filter, so we do it here)
-# ══════════════════════════════════════════════════════════════════════════════
-
-def _as_utc(dt: datetime | None) -> datetime | None:
-    if dt is None:
-        return None
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-
-
-def _parse_article_dt(raw: dict) -> datetime | None:
-    """Parse Scrappa's iso_date (preferred) or display date into a UTC datetime."""
-    for value in (raw.get("iso_date"), raw.get("date")):
-        if not value or not isinstance(value, str):
-            continue
-        v = value.strip()
-        try:
-            return _as_utc(datetime.fromisoformat(v.replace("Z", "+00:00")))
-        except ValueError:
-            pass
-        # e.g. "11/28/2026, 08:00 AM, +0000 UTC"
-        for fmt in ("%m/%d/%Y, %I:%M %p, %z UTC", "%m/%d/%Y, %I:%M %p, %z", "%B %d, %Y", "%d %B %Y"):
-            try:
-                return _as_utc(datetime.strptime(v, fmt))
-            except ValueError:
-                pass
-    return None
-
-
-def _norm_title(title: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", (title or "").lower()))
-
-
-def _last_run_cutoff(db) -> datetime | None:
-    """
-    Start time of the previous Google News run that produced a Teams card.
-    Articles published before this were already eligible last time.
-    """
-    try:
-        from db_models import NewsletterJob, TaskHistory
-        job = db.query(NewsletterJob).order_by(NewsletterJob.created_at.desc()).first()
-        if not job:
-            return None
-        ts = None
-        if job.task_id:
-            row = db.query(TaskHistory).filter_by(task_id=job.task_id).first()
-            if row and row.started_at:
-                ts = row.started_at
-        return _as_utc(ts or job.created_at)
-    except Exception as exc:
-        logger.warning("Could not determine last Google News run time: %s", exc)
-        return None
-
-
-class _Freshness:
-    """Decides whether an article is new: published after cutoff and never seen before."""
-
-    def __init__(self, db, cutoff: datetime | None):
-        self.db = db
-        self.cutoff = cutoff
-        self.seen_urls: set[str] = set()     # within this run
-        self.seen_titles: set[str] = set()
-
-    def is_recent(self, raw: dict) -> bool:
-        if self.cutoff is None:
-            return True
-        dt = _parse_article_dt(raw)
-        # No usable date → can't prove it's fresh → drop it
-        return dt is not None and dt > self.cutoff
-
-    def filter_known(self, articles: list[dict]) -> list[dict]:
-        """Drop articles already in this run or already stored in google_news_articles."""
-        known_urls: set[str] = set()
-        known_titles: set[str] = set()
-        if self.db is not None and articles:
-            try:
-                from sqlalchemy import or_
-                from db_models import GoogleNewsArticle
-                urls   = [a["url"] for a in articles if a.get("url")]
-                titles = [a["title"] for a in articles if a.get("title")]
-                rows = (
-                    self.db.query(GoogleNewsArticle.google_news_url, GoogleNewsArticle.title)
-                    .filter(or_(GoogleNewsArticle.google_news_url.in_(urls),
-                                GoogleNewsArticle.title.in_(titles)))
-                    .all()
-                )
-                known_urls   = {r[0] for r in rows if r[0]}
-                known_titles = {_norm_title(r[1]) for r in rows if r[1]}
-            except Exception as exc:
-                logger.warning("Duplicate check against DB failed: %s", exc)
-
-        fresh = []
-        for a in articles:
-            url, nt = a.get("url", ""), _norm_title(a.get("title", ""))
-            if (url and (url in known_urls or url in self.seen_urls)) or \
-               (nt and (nt in known_titles or nt in self.seen_titles)):
-                continue
-            if url:
-                self.seen_urls.add(url)
-            if nt:
-                self.seen_titles.add(nt)
-            fresh.append(a)
-        return fresh
-
-
 def _scrape_keyword(
     api_key:    str,
     keyword:    str,
@@ -268,7 +163,6 @@ def _scrape_keyword(
     country:    str,
     sort:       int,
     scraped_at: str,
-    fresh:      _Freshness | None = None,
 ) -> tuple[list, int]:
     api_q, _ = _build_query(keyword)
     logger.info("Scrappa query: %r | fuzzy keyword: %s", api_q, keyword)
@@ -296,34 +190,22 @@ def _scrape_keyword(
         else:
             consecutive_zero = 0
 
-        matched   = []
-        n_recent  = 0
+        new_count = 0
         for raw in articles:
             global_pos  += 1
-            if fresh is not None and not fresh.is_recent(raw):
-                continue
-            n_recent += 1
             stories_text = " ".join(s.get("title", "") for s in (raw.get("stories") or []))
             if _all_words_present(keyword, raw.get("title", ""), raw.get("snippet", ""), stories_text):
-                matched.append(_normalise(raw, global_pos, keyword, scraped_at))
-
-        if fresh is not None:
-            matched = fresh.filter_known(matched)
-        new_count = min(len(matched), max_r - len(collected))
-        collected.extend(matched[:new_count])
+                collected.append(_normalise(raw, global_pos, keyword, scraped_at))
+                new_count += 1
+                if len(collected) >= max_r:
+                    break
 
         logger.info(
-            "  Page %d: %d raw → %d recent → +%d new | total %d / %d",
-            page, len(articles), n_recent, new_count, len(collected), max_r,
+            "  Page %d: %d raw → +%d matched | total %d / %d",
+            page, len(articles), new_count, len(collected), max_r,
         )
 
         if len(collected) >= max_r:
-            break
-
-        # Results are sorted newest-first: once a whole page is older than the
-        # cutoff, every following page will be too — stop and save credits.
-        if fresh is not None and fresh.cutoff is not None and n_recent == 0:
-            logger.info("  Page %d entirely older than %s — stopping.", page, fresh.cutoff.isoformat())
             break
 
         page += 1
@@ -333,29 +215,14 @@ def _scrape_keyword(
 
 
 def run_google_news(keywords: List[str], max_results: int = 50,
-                    task_id: str = "", db=None, since_date: str | None = None) -> dict:
+                    task_id: str = "", db=None) -> dict:
     """
     Entry point called by _run_scraper in main.py.
     Same interface as the old apify_google_news.run_google_news,
     extended with max_results.
-
-    Only fresh, unique articles are returned (and sent to Teams):
-      - published after the previous run's start time (or since_date, whichever is later)
-      - not already stored in google_news_articles (by URL or title)
     """
     api_key    = _get_api_key()
     scraped_at = datetime.now(tz=timezone.utc).isoformat()
-
-    cutoff = _last_run_cutoff(db) if db is not None else None
-    if since_date:
-        try:
-            user_cutoff = _as_utc(datetime.fromisoformat(since_date))
-            cutoff = max(cutoff, user_cutoff) if cutoff else user_cutoff
-        except ValueError:
-            logger.warning("Invalid since_date %r — ignored", since_date)
-    fresh = _Freshness(db, cutoff)
-    logger.info("Google News: only articles published after %s",
-                cutoff.isoformat() if cutoff else "(no previous run — no date cutoff)")
 
     lang    = DEFAULT_LANGUAGE
     country = DEFAULT_COUNTRY
@@ -370,7 +237,7 @@ def run_google_news(keywords: List[str], max_results: int = 50,
     for kw in keywords:
         logger.info("Google News [Scrappa]: keyword=%r max=%d", kw, per_kw)
         articles, reqs = _scrape_keyword(
-            api_key, kw.strip(), per_kw, lang, country, sort, scraped_at, fresh
+            api_key, kw.strip(), per_kw, lang, country, sort, scraped_at
         )
         total_requests += reqs
         for a in articles:
@@ -407,6 +274,7 @@ def run_google_news(keywords: List[str], max_results: int = 50,
             payload["newsletter_job_id"]  = job.get("job_id")
             payload["webhook_status"]     = job.get("status")
             payload["newsletters_created"] = job.get("newsletters_created", 0)
+            payload["teams_sent"]         = job.get("teams_sent", False)
             logger.info(
                 "Google News: webhook triggered — job_id=%s status=%s newsletters=%d",
                 job.get("job_id"), job.get("status"), payload["newsletters_created"],

@@ -36,6 +36,8 @@ import PeopleIcon         from "@mui/icons-material/People";
 import AddIcon            from "@mui/icons-material/Add";
 import VisibilityIcon     from "@mui/icons-material/Visibility";
 import SearchIcon         from "@mui/icons-material/Search";
+import CheckCircleIcon    from "@mui/icons-material/CheckCircle";
+import ErrorOutlineIcon   from "@mui/icons-material/ErrorOutline";
 import { useAppTheme }    from "../AppThemeContext";
 
 
@@ -1726,6 +1728,86 @@ const Newsletter = () => {
   const [inspectAudience,   setInspectAudience]   = useState(null);
   const [snack,             setSnack]             = useState({ open: false, msg: "", severity: "success" });
 
+  // ── "Generate Newsletters": runs the same flow as the Teams scheduler ───────
+  // genRunning tracks the run itself (scrape → Teams card) and is independent
+  // of the popup, so closing the popup never affects the flow.
+  const [genRunning, setGenRunning] = useState(false);
+  // genPopup.stage: "started" | "sent" | "empty" | "error"
+  const [genPopup, setGenPopup] = useState({ open: false, stage: "started", keywordCount: 0, articleCount: 0, error: "" });
+  const genTaskPollRef = useRef(null); // polls /api/tasks/{id} until the scrape finishes
+  const genNlPollRef   = useRef(null); // fast newsletter refresh while awaiting Teams approval
+  const genNlStopRef   = useRef(null);
+
+  const closeGenPopup = () => setGenPopup((prev) => ({ ...prev, open: false }));
+
+  const stopGenPolling = useCallback(() => {
+    if (genTaskPollRef.current) { clearInterval(genTaskPollRef.current); genTaskPollRef.current = null; }
+    if (genNlPollRef.current)   { clearInterval(genNlPollRef.current);   genNlPollRef.current   = null; }
+    if (genNlStopRef.current)   { clearTimeout(genNlStopRef.current);    genNlStopRef.current   = null; }
+  }, []);
+
+  useEffect(() => stopGenPolling, [stopGenPolling]);
+
+  // Once the card is in Teams, refresh newsletters every 10s for up to 30 min
+  // so approved newsletters appear without a manual reload.
+  const startFastNewsletterRefresh = useCallback(() => {
+    if (genNlPollRef.current) clearInterval(genNlPollRef.current);
+    if (genNlStopRef.current) clearTimeout(genNlStopRef.current);
+    genNlPollRef.current = setInterval(() => fetchNewsletters(true), 10_000);
+    genNlStopRef.current = setTimeout(() => {
+      clearInterval(genNlPollRef.current);
+      genNlPollRef.current = null;
+    }, 30 * 60_000);
+  }, [fetchNewsletters]);
+
+  const handleGenerateNewsletters = async () => {
+    if (genRunning) return;
+    setGenRunning(true);
+    try {
+      const res  = await apiFetch(`${API_BASE}/api/webhook/google-news/auto-scrape`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
+
+      setGenPopup({ open: true, stage: "started", keywordCount: data.keyword_count || 0, articleCount: 0, error: "" });
+
+      const taskId    = data.task_id;
+      const startedAt = Date.now();
+      if (genTaskPollRef.current) clearInterval(genTaskPollRef.current);
+      genTaskPollRef.current = setInterval(async () => {
+        try {
+          const tRes = await apiFetch(`${API_BASE}/api/tasks/${taskId}`);
+          if (!tRes.ok) return;
+          const task = await tRes.json();
+          if (task.status === "running" && Date.now() - startedAt < 15 * 60_000) return;
+
+          clearInterval(genTaskPollRef.current);
+          genTaskPollRef.current = null;
+          setGenRunning(false);
+
+          const result = task.result || {};
+          const count  = result.total_articles || 0;
+          if (task.status === "completed" && count > 0 && result.teams_sent && !result.webhook_error) {
+            setGenPopup((prev) => ({ ...prev, open: true, stage: "sent", articleCount: count }));
+            startFastNewsletterRefresh();
+          } else if (task.status === "completed" && count === 0) {
+            setGenPopup((prev) => ({ ...prev, open: true, stage: "empty", articleCount: 0 }));
+          } else {
+            const err = task.error || result.webhook_error
+              || (task.status === "running" ? "Timed out waiting for article collection." : "")
+              || "Articles were collected but could not be sent to Teams. Check WEBHOOK_URL.";
+            setGenPopup((prev) => ({ ...prev, open: true, stage: "error", articleCount: count, error: err }));
+          }
+          fetchNewsletters(true);
+        } catch (e) {
+          console.error("Generate newsletters: task poll failed", e);
+        }
+      }, 3000);
+    } catch (e) {
+      setGenRunning(false);
+      setGenPopup({ open: true, stage: "error", keywordCount: 0, articleCount: 0, error: e.message || "Could not start article collection." });
+    }
+  };
+
   // Deep-link from Teams Adaptive Card (e.g. /newsletter?id=123&edit=true)
   const initialDeepLinkHandled = useRef(false);
   useEffect(() => {
@@ -1853,58 +1935,6 @@ const Newsletter = () => {
     setIsLiveEditing(false);
   };
 
-  // ── Generate Newsletters: scrape fresh Google News for saved keywords → Teams ──
-  const [generating, setGenerating] = useState(false);
-
-  const handleGenerateNewsletters = async () => {
-    setGenerating(true);
-    try {
-      const res = await apiFetch(`${API_BASE}/api/webhook/google-news/auto-scrape`, { method: "POST" });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "Failed to start Google News scrape.");
-
-      setSnack({
-        open: true,
-        msg: `Fetching fresh articles for ${data.keyword_count} keyword(s)…`,
-        severity: "info",
-      });
-
-      // Poll the task until the scrape finishes (max ~5 min)
-      let task = null;
-      for (let i = 0; i < 100; i++) {
-        await new Promise(r => setTimeout(r, 3000));
-        const tRes = await apiFetch(`${API_BASE}/api/tasks/${data.task_id}`);
-        if (!tRes.ok) continue;
-        task = await tRes.json();
-        if (task.status !== "running") break;
-      }
-
-      if (!task || task.status === "running") {
-        setSnack({ open: true, msg: "Still scraping in the background — check Teams shortly.", severity: "info" });
-      } else if (task.status === "failed") {
-        throw new Error(task.error || "Google News scrape failed.");
-      } else {
-        const result = task.result || {};
-        const count = result.total_articles || 0;
-        if (count === 0) {
-          setSnack({ open: true, msg: "No new articles since the last run — nothing sent to Teams.", severity: "info" });
-        } else if (result.webhook_error) {
-          throw new Error(`Found ${count} new article(s), but sending to Teams failed: ${result.webhook_error}`);
-        } else {
-          setSnack({
-            open: true,
-            msg: `${count} new article(s) sent to Teams — select them there to generate newsletters.`,
-            severity: "success",
-          });
-        }
-      }
-    } catch (err) {
-      setSnack({ open: true, msg: err.message || "Failed to generate newsletters.", severity: "error" });
-    } finally {
-      setGenerating(false);
-    }
-  };
-
   const handleCampaignSent = (result) => {
     let msg = "Campaign successfully sent via Mailchimp!";
     if (result.action === "draft") {
@@ -1933,14 +1963,14 @@ const Newsletter = () => {
           Newsletter
         </Typography>
 
-        <Box sx={{ display: "flex", gap: 1.5, flexWrap: "wrap" }}>
+        <Stack direction="row" spacing={1.5} sx={{ flexWrap: "wrap", rowGap: 1 }}>
           <Button
             variant="contained"
-            disabled={generating}
-            startIcon={generating
+            startIcon={genRunning
               ? <CircularProgress size={14} sx={{ color: "inherit" }} />
               : <AutoAwesomeIcon sx={{ fontSize: 16 }} />}
             onClick={handleGenerateNewsletters}
+            disabled={genRunning}
             sx={{
               textTransform: "none",
               fontSize: "0.82rem",
@@ -1948,9 +1978,10 @@ const Newsletter = () => {
               bgcolor: "#3b82f6",
               boxShadow: "none",
               "&:hover": { bgcolor: "#2563eb", boxShadow: "none" },
+              "&.Mui-disabled": { bgcolor: "#3b82f6", color: "#fff", opacity: 0.7 },
             }}
           >
-            {generating ? "Fetching articles…" : "Generate Newsletters"}
+            {genRunning ? "Generating…" : "Generate Newsletters"}
           </Button>
 
           <Button
@@ -1968,7 +1999,7 @@ const Newsletter = () => {
           >
             Manage Audiences
           </Button>
-        </Box>
+        </Stack>
       </Box>
 
       {loading ? (
@@ -2392,6 +2423,66 @@ const Newsletter = () => {
         C={C}
       />
 
+      {/* Generate Newsletters popup — closable via ✕, Esc, or clicking outside.
+          Closing only hides it; the run keeps going in the background. */}
+      <Dialog open={genPopup.open} onClose={closeGenPopup} maxWidth="xs" fullWidth
+        PaperProps={{ sx: { bgcolor: C.card, border: `1px solid ${C.border}`, borderRadius: 2 } }}>
+        <IconButton
+          aria-label="Close"
+          onClick={closeGenPopup}
+          size="small"
+          sx={{ position: "absolute", top: 8, right: 8, color: C.textMuted }}
+        >
+          <CloseIcon fontSize="small" />
+        </IconButton>
+        <DialogContent sx={{ textAlign: "center", pt: 4, pb: 3.5, px: 4 }}>
+          {genPopup.stage === "started" && (
+            <>
+              <CircularProgress size={40} sx={{ color: "#3b82f6", mb: 2 }} />
+              <Typography sx={{ color: C.text, fontWeight: 700, fontSize: "1.05rem", mb: 0.75 }}>
+                Article collection started on {genPopup.keywordCount} keyword{genPopup.keywordCount === 1 ? "" : "s"}
+              </Typography>
+              <Typography variant="body2" sx={{ color: C.textMuted }}>
+                You can close this. We'll let you know when the articles are sent to Teams.
+              </Typography>
+            </>
+          )}
+          {genPopup.stage === "sent" && (
+            <>
+              <CheckCircleIcon sx={{ color: "#22c55e", fontSize: 48, mb: 1.5 }} />
+              <Typography sx={{ color: C.text, fontWeight: 700, fontSize: "1.05rem", mb: 0.75 }}>
+                Articles sent on Teams
+              </Typography>
+              <Typography variant="body2" sx={{ color: C.textMuted }}>
+                {genPopup.articleCount} article{genPopup.articleCount === 1 ? " is" : "s are"} waiting for your approval in Teams.
+                Approved newsletters will appear here automatically.
+              </Typography>
+            </>
+          )}
+          {genPopup.stage === "empty" && (
+            <>
+              <ErrorOutlineIcon sx={{ color: "#f59e0b", fontSize: 48, mb: 1.5 }} />
+              <Typography sx={{ color: C.text, fontWeight: 700, fontSize: "1.05rem", mb: 0.75 }}>
+                No articles found
+              </Typography>
+              <Typography variant="body2" sx={{ color: C.textMuted }}>
+                Google News returned no articles for the assigned keywords, so nothing was sent to Teams.
+              </Typography>
+            </>
+          )}
+          {genPopup.stage === "error" && (
+            <>
+              <ErrorOutlineIcon sx={{ color: "#ef4444", fontSize: 48, mb: 1.5 }} />
+              <Typography sx={{ color: C.text, fontWeight: 700, fontSize: "1.05rem", mb: 0.75 }}>
+                Newsletter generation failed
+              </Typography>
+              <Typography variant="body2" sx={{ color: C.textMuted, wordBreak: "break-word" }}>
+                {genPopup.error}
+              </Typography>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
 
       <Snackbar
         open={snack.open}

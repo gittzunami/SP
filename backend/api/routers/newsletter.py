@@ -139,6 +139,19 @@ def get_newsletter_jobs(db: Session = Depends(get_db)):
     return {"jobs": get_all_jobs(db)}
 
 
+@router.post("/api/newsletter/jobs/{job_id}/retry")
+def retry_newsletter_job(job_id: str = FPath(...), db: Session = Depends(get_db)):
+    """Re-runs newsletter generation for a failed job using its saved article selection."""
+    from newsletter_service import process_webhook_response
+    try:
+        return process_webhook_response(db, job_id, approved=True, reason="Retry")
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    except Exception as e:
+        logger.exception("Retry of job %s failed: %s", job_id, e)
+        raise HTTPException(500, f"Retry failed: {e}")
+
+
 @router.get("/api/newsletter/pending")
 def get_pending_newsletter_jobs(db: Session = Depends(get_db)):
     from newsletter_service import get_pending_jobs
@@ -522,13 +535,14 @@ def _run_auto_scrape(task_id: str, keywords: list[str]) -> None:
             logger.warning("Could not mark auto-scrape task completed in DB: %s", exc)
     except Exception as exc:
         logger.error("Auto-scrape failed for task %s: %s", task_id[:8], exc)
+        # Mark the task failed so callers polling /api/tasks/{id} don't wait forever.
         finished_at = datetime.now(tz=timezone.utc)
-        # Scrappa errors are formatted "user message|||technical detail"
-        user_msg = str(exc).split("|||")[0][:500]
         try:
             from core.container import state
             state.task_registry[task_id].update({
-                "status": "failed", "finished_at": finished_at.isoformat(), "error": user_msg,
+                "status": "failed",
+                "finished_at": finished_at.isoformat(),
+                "error": str(exc),
             })
         except Exception:
             pass
@@ -539,7 +553,6 @@ def _run_auto_scrape(task_id: str, keywords: list[str]) -> None:
                 if row:
                     row.status = "failed"
                     row.finished_at = finished_at
-                    row.error = user_msg
                     db.commit()
         except Exception as db_exc:
             logger.warning("Could not mark auto-scrape task failed in DB: %s", db_exc)
