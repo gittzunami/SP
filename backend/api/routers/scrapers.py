@@ -293,6 +293,7 @@ def _run_scraper(task_id: str, scraper: str, cfg) -> None:
             result = mod.run_google_news(
                 keywords=cfg.keywords, max_results=cfg.max_results,
                 task_id=task_id, db=spend_db,
+                since_date=getattr(cfg, "since_date", None),
             )
         else:
             result = mod.run(cfg)

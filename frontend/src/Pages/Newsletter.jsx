@@ -1853,6 +1853,58 @@ const Newsletter = () => {
     setIsLiveEditing(false);
   };
 
+  // ── Generate Newsletters: scrape fresh Google News for saved keywords → Teams ──
+  const [generating, setGenerating] = useState(false);
+
+  const handleGenerateNewsletters = async () => {
+    setGenerating(true);
+    try {
+      const res = await apiFetch(`${API_BASE}/api/webhook/google-news/auto-scrape`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Failed to start Google News scrape.");
+
+      setSnack({
+        open: true,
+        msg: `Fetching fresh articles for ${data.keyword_count} keyword(s)…`,
+        severity: "info",
+      });
+
+      // Poll the task until the scrape finishes (max ~5 min)
+      let task = null;
+      for (let i = 0; i < 100; i++) {
+        await new Promise(r => setTimeout(r, 3000));
+        const tRes = await apiFetch(`${API_BASE}/api/tasks/${data.task_id}`);
+        if (!tRes.ok) continue;
+        task = await tRes.json();
+        if (task.status !== "running") break;
+      }
+
+      if (!task || task.status === "running") {
+        setSnack({ open: true, msg: "Still scraping in the background — check Teams shortly.", severity: "info" });
+      } else if (task.status === "failed") {
+        throw new Error(task.error || "Google News scrape failed.");
+      } else {
+        const result = task.result || {};
+        const count = result.total_articles || 0;
+        if (count === 0) {
+          setSnack({ open: true, msg: "No new articles since the last run — nothing sent to Teams.", severity: "info" });
+        } else if (result.webhook_error) {
+          throw new Error(`Found ${count} new article(s), but sending to Teams failed: ${result.webhook_error}`);
+        } else {
+          setSnack({
+            open: true,
+            msg: `${count} new article(s) sent to Teams — select them there to generate newsletters.`,
+            severity: "success",
+          });
+        }
+      }
+    } catch (err) {
+      setSnack({ open: true, msg: err.message || "Failed to generate newsletters.", severity: "error" });
+    } finally {
+      setGenerating(false);
+    }
+  };
+
   const handleCampaignSent = (result) => {
     let msg = "Campaign successfully sent via Mailchimp!";
     if (result.action === "draft") {
@@ -1881,21 +1933,42 @@ const Newsletter = () => {
           Newsletter
         </Typography>
 
-        <Button
-          variant="outlined"
-          startIcon={<PeopleIcon sx={{ fontSize: 16 }} />}
-          onClick={() => setAudienceModalOpen(true)}
-          sx={{
-            textTransform: "none",
-            fontSize: "0.82rem",
-            fontWeight: 600,
-            borderColor: C.border,
-            color: C.text,
-            "&:hover": { borderColor: "#3b82f6", bgcolor: C.hover },
-          }}
-        >
-          Manage Audiences
-        </Button>
+        <Box sx={{ display: "flex", gap: 1.5, flexWrap: "wrap" }}>
+          <Button
+            variant="contained"
+            disabled={generating}
+            startIcon={generating
+              ? <CircularProgress size={14} sx={{ color: "inherit" }} />
+              : <AutoAwesomeIcon sx={{ fontSize: 16 }} />}
+            onClick={handleGenerateNewsletters}
+            sx={{
+              textTransform: "none",
+              fontSize: "0.82rem",
+              fontWeight: 600,
+              bgcolor: "#3b82f6",
+              boxShadow: "none",
+              "&:hover": { bgcolor: "#2563eb", boxShadow: "none" },
+            }}
+          >
+            {generating ? "Fetching articles…" : "Generate Newsletters"}
+          </Button>
+
+          <Button
+            variant="outlined"
+            startIcon={<PeopleIcon sx={{ fontSize: 16 }} />}
+            onClick={() => setAudienceModalOpen(true)}
+            sx={{
+              textTransform: "none",
+              fontSize: "0.82rem",
+              fontWeight: 600,
+              borderColor: C.border,
+              color: C.text,
+              "&:hover": { borderColor: "#3b82f6", bgcolor: C.hover },
+            }}
+          >
+            Manage Audiences
+          </Button>
+        </Box>
       </Box>
 
       {loading ? (
