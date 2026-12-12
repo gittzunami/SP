@@ -1765,9 +1765,13 @@ const Newsletter = () => {
   // ── Keyword popup shown before a run: add / read / edit / delete keywords ──
   // Keywords live in the "newsletter" pool (scraper_keywords) so they persist.
   const KW_POOL = "newsletter";
+  // "Articles per keyword" for this button only (the Teams scheduler is not
+  // affected). Empty = no limit. Remembered in user preferences.
+  const LIMIT_PREF = "nl_generate_per_keyword_limit";
+  const MAX_PER_KEYWORD = 1250; // scraper safety stop: 50 pages × 25 results
   const [kwDialog, setKwDialog] = useState({
     open: false, loading: false, busy: false, error: "",
-    list: [], input: "", editingId: null, editValue: "",
+    list: [], input: "", editingId: null, editValue: "", limit: "",
   });
   const patchKw = (patch) => setKwDialog((prev) => ({ ...prev, ...patch }));
 
@@ -1780,10 +1784,13 @@ const Newsletter = () => {
 
   const openKeywordDialog = async () => {
     if (genRunning) return;
-    setKwDialog({ open: true, loading: true, busy: false, error: "", list: [], input: "", editingId: null, editValue: "" });
+    setKwDialog({ open: true, loading: true, busy: false, error: "", list: [], input: "", editingId: null, editValue: "", limit: "" });
     try {
-      const list = await loadNewsletterKeywords();
-      patchKw({ list, loading: false });
+      const [list, savedLimit] = await Promise.all([
+        loadNewsletterKeywords(),
+        getPref(LIMIT_PREF, ""),
+      ]);
+      patchKw({ list, limit: String(savedLimit ?? ""), loading: false });
     } catch (e) {
       patchKw({ loading: false, error: e.message || "Could not load keywords." });
     }
@@ -1794,6 +1801,16 @@ const Newsletter = () => {
   // Splits "a, b,c" (or one per line) into trimmed, non-empty keywords.
   const parseKeywordInput = (text) =>
     text.split(/[,\n]/).map((k) => k.trim()).filter(Boolean);
+
+  // "" → null (no limit); a whole number 1–1250 → that number; else → NaN (invalid).
+  const parseLimit = (text) => {
+    const t = String(text ?? "").trim();
+    if (!t) return null;
+    if (!/^\d+$/.test(t)) return NaN;
+    const n = parseInt(t, 10);
+    return n >= 1 && n <= MAX_PER_KEYWORD ? n : NaN;
+  };
+  const limitInvalid = Number.isNaN(parseLimit(kwDialog.limit));
 
   // Saves whatever is in the comma-separated box. Returns the refreshed list.
   const addKeywordsFromInput = async () => {
@@ -1875,19 +1892,32 @@ const Newsletter = () => {
       patchKw({ error: "Add at least one keyword first." });
       return;
     }
+    const limit = parseLimit(kwDialog.limit);
+    if (Number.isNaN(limit)) {
+      patchKw({ error: `Articles per keyword must be a whole number from 1 to ${MAX_PER_KEYWORD}, or empty for no limit.` });
+      return;
+    }
+    setPref(LIMIT_PREF, limit == null ? "" : String(limit)); // remember for next time
     patchKw({ open: false });
-    startNewsletterGeneration();
+    startNewsletterGeneration(limit);
   };
 
-  const startNewsletterGeneration = async () => {
+  const startNewsletterGeneration = async (perKeywordLimit = null) => {
     if (genRunning) return;
     setGenRunning(true);
     try {
-      const res  = await apiFetch(`${API_BASE}/api/newsletter/generate`, { method: "POST" });
+      const res  = await apiFetch(`${API_BASE}/api/newsletter/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ per_keyword_limit: perKeywordLimit }),
+      });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
 
-      setGenPopup({ open: true, stage: "started", keywordCount: data.keyword_count || 0, articleCount: 0, error: "" });
+      setGenPopup({
+        open: true, stage: "started", keywordCount: data.keyword_count || 0,
+        perKeywordLimit: data.per_keyword_limit ?? null, articleCount: 0, error: "",
+      });
 
       const taskId    = data.task_id;
       const startedAt = Date.now();
@@ -2626,6 +2656,26 @@ const Newsletter = () => {
             </Box>
           )}
 
+          <Divider sx={{ my: 2.5, borderColor: C.border }} />
+
+          <TextField
+            label="Articles per keyword"
+            size="small"
+            value={kwDialog.limit}
+            onChange={(e) => patchKw({ limit: e.target.value.replace(/[^\d]/g, "") })}
+            disabled={kwDialog.loading || kwDialog.busy}
+            error={limitInvalid}
+            helperText={limitInvalid
+              ? `Enter a number from 1 to ${MAX_PER_KEYWORD}, or leave empty`
+              : "Same limit for every keyword. Leave empty for no limit."}
+            placeholder="No limit"
+            inputProps={{ inputMode: "numeric", pattern: "[0-9]*" }}
+            InputLabelProps={{ shrink: true, sx: { color: C.textMuted } }}
+            InputProps={{ sx: { color: C.text } }}
+            FormHelperTextProps={{ sx: { color: limitInvalid ? undefined : C.textMuted, ml: 0 } }}
+            sx={{ width: 260 }}
+          />
+
           {kwDialog.error && (
             <Alert severity="error" sx={{ mt: 2 }} onClose={() => patchKw({ error: "" })}>
               {kwDialog.error}
@@ -2644,7 +2694,7 @@ const Newsletter = () => {
             startIcon={<AutoAwesomeIcon sx={{ fontSize: 16 }} />}
             onClick={confirmGenerate}
             disabled={
-              kwDialog.loading || kwDialog.busy || kwDialog.editingId !== null ||
+              kwDialog.loading || kwDialog.busy || kwDialog.editingId !== null || limitInvalid ||
               (kwDialog.list.length === 0 && !parseKeywordInput(kwDialog.input).length)
             }
             sx={{ textTransform: "none", fontWeight: 600, bgcolor: "#3b82f6", boxShadow: "none",
@@ -2673,6 +2723,8 @@ const Newsletter = () => {
               <CircularProgress size={40} sx={{ color: "#3b82f6", mb: 2 }} />
               <Typography sx={{ color: C.text, fontWeight: 700, fontSize: "1.05rem", mb: 0.75 }}>
                 Article collection started on {genPopup.keywordCount} keyword{genPopup.keywordCount === 1 ? "" : "s"}
+                {" · "}
+                {genPopup.perKeywordLimit ? `up to ${genPopup.perKeywordLimit} per keyword` : "no limit"}
               </Typography>
               <Typography variant="body2" sx={{ color: C.textMuted }}>
                 You can close this. We'll let you know when the articles are sent to Teams.

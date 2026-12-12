@@ -168,7 +168,7 @@ def _normalise(raw: dict, global_pos: int, keyword: str, scraped_at: str) -> dic
 def _scrape_keyword(
     api_key:    str,
     keyword:    str,
-    max_r:      int,
+    max_r:      int | None,
     lang:       str,
     country:    str,
     sort:       int,
@@ -177,13 +177,19 @@ def _scrape_keyword(
     api_q, _ = _build_query(keyword)
     logger.info("Scrappa query: %r | fuzzy keyword: %s", api_q, keyword)
 
+    # max_r None = no limit: keep paging until Google News runs out of results
+    # (empty pages, or pages with nothing new). MAX_PAGES is only a safety stop.
+    def _full() -> bool:
+        return max_r is not None and len(collected) >= max_r
+
     collected        = []
     page             = 1
     n_requests       = 0
     global_pos       = 0
     consecutive_zero = 0
+    seen_raw: set[str] = set()   # links already returned for this keyword
 
-    while len(collected) < max_r and page <= MAX_PAGES:
+    while not _full() and page <= MAX_PAGES:
         logger.info("  Fetching page %d …", page)
         data        = _fetch_page(api_key, api_q, lang, country, page, sort)
         n_requests += 1
@@ -200,6 +206,15 @@ def _scrape_keyword(
         else:
             consecutive_zero = 0
 
+        # Past the last real page Google News can repeat earlier results; a page
+        # with no unseen link means there is nothing more to collect.
+        page_links = {(a.get("link") or a.get("url") or a.get("title") or "") for a in articles}
+        unseen = page_links - seen_raw
+        seen_raw |= page_links
+        if not unseen:
+            logger.info("  Page %d only repeats earlier results — stopping.", page)
+            break
+
         new_count = 0
         for raw in articles:
             global_pos  += 1
@@ -207,15 +222,16 @@ def _scrape_keyword(
             if _all_words_present(keyword, raw.get("title", ""), raw.get("snippet", ""), stories_text):
                 collected.append(_normalise(raw, global_pos, keyword, scraped_at))
                 new_count += 1
-                if len(collected) >= max_r:
+                if _full():
                     break
 
         logger.info(
-            "  Page %d: %d raw → +%d matched | total %d / %d",
-            page, len(articles), new_count, len(collected), max_r,
+            "  Page %d: %d raw → +%d matched | total %d / %s",
+            page, len(articles), new_count, len(collected),
+            max_r if max_r is not None else "no limit",
         )
 
-        if len(collected) >= max_r:
+        if _full():
             break
 
         page += 1
@@ -224,12 +240,12 @@ def _scrape_keyword(
     return collected, n_requests
 
 
-def run_google_news(keywords: List[str], max_results: int = 50,
+def run_google_news(keywords: List[str], max_results: int | None = 50,
                     task_id: str = "", db=None) -> dict:
     """
     Entry point called by _run_scraper in main.py.
     Same interface as the old apify_google_news.run_google_news,
-    extended with max_results.
+    extended with max_results (None = no limit per keyword).
     """
     api_key    = _get_api_key()
     scraped_at = datetime.now(tz=timezone.utc).isoformat()
@@ -251,7 +267,7 @@ def run_google_news(keywords: List[str], max_results: int = 50,
         raise RuntimeError("Google News: no keywords to search")
 
     # Ceil (not floor) so every keyword gets a fair share of max_results.
-    per_kw = max(1, -(-max_results // len(keywords)))
+    per_kw = None if max_results is None else max(1, -(-max_results // len(keywords)))
 
     all_articles:  list = []
     total_requests: int = 0
@@ -262,7 +278,8 @@ def run_google_news(keywords: List[str], max_results: int = 50,
     keyword_errors: dict[str, str] = {}
 
     for i, kw in enumerate(keywords):
-        logger.info("Google News [Scrappa]: keyword %d/%d=%r max=%d", i + 1, len(keywords), kw, per_kw)
+        logger.info("Google News [Scrappa]: keyword %d/%d=%r max=%s", i + 1, len(keywords), kw,
+                    per_kw if per_kw is not None else "no limit")
         try:
             articles, reqs = _scrape_keyword(
                 api_key, kw, per_kw, lang, country, sort, scraped_at
