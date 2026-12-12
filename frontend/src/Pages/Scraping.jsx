@@ -183,7 +183,7 @@ const Scraping = () => {
   const [maxItems,     setMaxItems]     = useState(50);
 
   // Keywords
-  const [keywords,    setKeywords]    = useState({ shared: [], google_news: [], auto: [], newsletter: [] });
+  const [keywords,    setKeywords]    = useState({ shared: [], google_news: [], auto: [] });
   const [selectedKws, setSelectedKws] = useState({});
 
   // Facebook Groups — persisted in DB
@@ -379,7 +379,6 @@ const Scraping = () => {
           shared:      data.shared || [],
           google_news: data.google_news || [],
           auto:        data.auto || [],
-          newsletter:  data.newsletter || [],
         });
       }
     } catch {}
@@ -494,14 +493,13 @@ const Scraping = () => {
 
   const handleDeleteKeyword = async (id) => {
     try {
-      const allKws = [...(keywords.shared || []), ...(keywords.google_news || []), ...(keywords.auto || []), ...(keywords.newsletter || [])];
+      const allKws = [...(keywords.shared || []), ...(keywords.google_news || []), ...(keywords.auto || [])];
       const deleted = allKws.find((k) => k.id === id);
       await apiFetch(`${API_BASE}/api/keywords/${id}`, { method: "DELETE" });
       setKeywords((prev) => ({
         shared:      (prev.shared || []).filter((k) => k.id !== id),
         google_news: (prev.google_news || []).filter((k) => k.id !== id),
         auto:        (prev.auto || []).filter((k) => k.id !== id),
-        newsletter:  (prev.newsletter || []).filter((k) => k.id !== id),
       }));
       setSelectedKws((prev) => {
         const updated = {};
@@ -1535,7 +1533,6 @@ const Scraping = () => {
           <Tab value="shared"      label="All Collectors" />
           <Tab value="google_news" label="Google News" />
           <Tab value="auto"        label={`Auto Keywords (${(keywords.auto || []).length})`} />
-          <Tab value="newsletter"  label={`Newsletter (${(keywords.newsletter || []).length})`} />
         </Tabs>
 
         <DialogContent>
@@ -1544,8 +1541,6 @@ const Scraping = () => {
               ? "Shared across Reddit, EduGeek, StackExchange, Autodesk, Twitter, Spiceworks, Quora."
               : kwModal.tab === "google_news"
               ? "Used for Google News collection and the scheduled (Teams) newsletter run."
-              : kwModal.tab === "newsletter"
-              ? "Used when you click Generate Newsletters on the Newsletters page."
               : "Used exclusively for background Auto-Scrape Webhooks across all 8 scrapers."}
           </Typography>
 

@@ -1728,8 +1728,9 @@ const Newsletter = () => {
   const [inspectAudience,   setInspectAudience]   = useState(null);
   const [snack,             setSnack]             = useState({ open: false, msg: "", severity: "success" });
 
-  // ── "Generate Newsletters": same flow as the Teams scheduler, but uses the ──
-  // ── Manage Keywords → Newsletter list instead of the Google News list ──────
+  // ── "Generate Newsletters": same flow as the Teams scheduler, but the ──────
+  // ── keywords come from the popup below (saved "newsletter" list), not from ──
+  // ── the Scraping page ───────────────────────────────────────────────────────
   // genRunning tracks the run itself (scrape → Teams card) and is independent
   // of the popup, so closing the popup never affects the flow.
   const [genRunning, setGenRunning] = useState(false);
@@ -1761,7 +1762,124 @@ const Newsletter = () => {
     }, 30 * 60_000);
   }, [fetchNewsletters]);
 
-  const handleGenerateNewsletters = async () => {
+  // ── Keyword popup shown before a run: add / read / edit / delete keywords ──
+  // Keywords live in the "newsletter" pool (scraper_keywords) so they persist.
+  const KW_POOL = "newsletter";
+  const [kwDialog, setKwDialog] = useState({
+    open: false, loading: false, busy: false, error: "",
+    list: [], input: "", editingId: null, editValue: "",
+  });
+  const patchKw = (patch) => setKwDialog((prev) => ({ ...prev, ...patch }));
+
+  const loadNewsletterKeywords = useCallback(async () => {
+    const res  = await apiFetch(`${API_BASE}/api/keywords`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `Could not load keywords (${res.status})`);
+    return data[KW_POOL] || [];
+  }, []);
+
+  const openKeywordDialog = async () => {
+    if (genRunning) return;
+    setKwDialog({ open: true, loading: true, busy: false, error: "", list: [], input: "", editingId: null, editValue: "" });
+    try {
+      const list = await loadNewsletterKeywords();
+      patchKw({ list, loading: false });
+    } catch (e) {
+      patchKw({ loading: false, error: e.message || "Could not load keywords." });
+    }
+  };
+
+  const closeKeywordDialog = () => { if (!kwDialog.busy) patchKw({ open: false }); };
+
+  // Splits "a, b,c" (or one per line) into trimmed, non-empty keywords.
+  const parseKeywordInput = (text) =>
+    text.split(/[,\n]/).map((k) => k.trim()).filter(Boolean);
+
+  // Saves whatever is in the comma-separated box. Returns the refreshed list.
+  const addKeywordsFromInput = async () => {
+    const kws = parseKeywordInput(kwDialog.input);
+    if (!kws.length) return kwDialog.list;
+    patchKw({ busy: true, error: "" });
+    try {
+      const res  = await apiFetch(`${API_BASE}/api/keywords`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keywords: kws, pool: KW_POOL }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `Could not add keywords (${res.status})`);
+      const list = await loadNewsletterKeywords();
+      patchKw({ list, input: "", busy: false });
+      return list;
+    } catch (e) {
+      patchKw({ busy: false, error: e.message || "Could not add keywords." });
+      return null;
+    }
+  };
+
+  // Enter saves, and the field's blur that follows would save again: guard it.
+  const kwEditSavingRef = useRef(false);
+  const saveKeywordEdit = async () => {
+    if (kwEditSavingRef.current) return;
+    const { editingId, editValue, list } = kwDialog;
+    const value = editValue.trim();
+    const original = list.find((k) => k.id === editingId);
+    if (!original || !value || value === original.keyword) {
+      patchKw({ editingId: null, editValue: "" });
+      return;
+    }
+    kwEditSavingRef.current = true;
+    patchKw({ busy: true, error: "" });
+    try {
+      const res  = await apiFetch(`${API_BASE}/api/keywords/${editingId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keyword: value }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `Could not update keyword (${res.status})`);
+      setKwDialog((prev) => ({
+        ...prev, busy: false, editingId: null, editValue: "",
+        list: prev.list.map((k) => (k.id === editingId ? { ...k, keyword: data.keyword } : k)),
+      }));
+    } catch (e) {
+      patchKw({ busy: false, error: e.message || "Could not update keyword." });
+    } finally {
+      kwEditSavingRef.current = false;
+    }
+  };
+
+  const deleteKeyword = async (id) => {
+    patchKw({ busy: true, error: "" });
+    try {
+      const res = await apiFetch(`${API_BASE}/api/keywords/${id}`, { method: "DELETE" });
+      if (!res.ok && res.status !== 404) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.detail || `Could not delete keyword (${res.status})`);
+      }
+      setKwDialog((prev) => ({
+        ...prev, busy: false,
+        list: prev.list.filter((k) => k.id !== id),
+        ...(prev.editingId === id ? { editingId: null, editValue: "" } : {}),
+      }));
+    } catch (e) {
+      patchKw({ busy: false, error: e.message || "Could not delete keyword." });
+    }
+  };
+
+  // "Generate" in the popup: save any typed-but-unadded keywords, then run.
+  const confirmGenerate = async () => {
+    const list = await addKeywordsFromInput();
+    if (!list) return;            // add failed; error is shown in the popup
+    if (!list.length) {
+      patchKw({ error: "Add at least one keyword first." });
+      return;
+    }
+    patchKw({ open: false });
+    startNewsletterGeneration();
+  };
+
+  const startNewsletterGeneration = async () => {
     if (genRunning) return;
     setGenRunning(true);
     try {
@@ -1970,7 +2088,7 @@ const Newsletter = () => {
             startIcon={genRunning
               ? <CircularProgress size={14} sx={{ color: "inherit" }} />
               : <AutoAwesomeIcon sx={{ fontSize: 16 }} />}
-            onClick={handleGenerateNewsletters}
+            onClick={openKeywordDialog}
             disabled={genRunning}
             sx={{
               textTransform: "none",
@@ -2424,6 +2542,119 @@ const Newsletter = () => {
         C={C}
       />
 
+      {/* Generate Newsletters keyword popup — shown before a run. Keywords are
+          saved to the "newsletter" list as they are added / edited / deleted. */}
+      <Dialog open={kwDialog.open} onClose={closeKeywordDialog} maxWidth="sm" fullWidth
+        PaperProps={{ sx: { bgcolor: C.card, border: `1px solid ${C.border}`, borderRadius: 2 } }}>
+        <DialogTitle sx={{ color: C.text, fontWeight: 700, fontSize: "1.05rem", pr: 6 }}>
+          Generate Newsletters
+          <IconButton
+            aria-label="Close"
+            onClick={closeKeywordDialog}
+            disabled={kwDialog.busy}
+            size="small"
+            sx={{ position: "absolute", top: 12, right: 12, color: C.textMuted }}
+          >
+            <CloseIcon fontSize="small" />
+          </IconButton>
+        </DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" sx={{ color: C.textMuted, mb: 2 }}>
+            Google News will be searched for these keywords and the articles sent to Teams for approval.
+            Keywords are saved for next time. Click a keyword to edit it.
+          </Typography>
+
+          <Stack direction="row" spacing={1} sx={{ mb: 2 }}>
+            <TextField
+              fullWidth size="small"
+              placeholder="Add keywords, comma separated — e.g. cloud backup, school IT, ransomware"
+              value={kwDialog.input}
+              onChange={(e) => patchKw({ input: e.target.value })}
+              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addKeywordsFromInput(); } }}
+              disabled={kwDialog.loading || kwDialog.busy}
+              InputProps={{ sx: { color: C.text } }}
+            />
+            <Button
+              variant="outlined"
+              startIcon={<AddIcon sx={{ fontSize: 16 }} />}
+              onClick={addKeywordsFromInput}
+              disabled={kwDialog.loading || kwDialog.busy || !parseKeywordInput(kwDialog.input).length}
+              sx={{ textTransform: "none", whiteSpace: "nowrap" }}
+            >
+              Add
+            </Button>
+          </Stack>
+
+          {kwDialog.loading ? (
+            <Box sx={{ display: "flex", justifyContent: "center", py: 3 }}>
+              <CircularProgress size={24} />
+            </Box>
+          ) : kwDialog.list.length === 0 ? (
+            <Typography variant="body2" sx={{ color: C.textMuted, textAlign: "center", py: 2 }}>
+              No keywords yet — add some above.
+            </Typography>
+          ) : (
+            <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1, alignItems: "center" }}>
+              {kwDialog.list.map((k) => (
+                kwDialog.editingId === k.id ? (
+                  <TextField
+                    key={k.id}
+                    size="small"
+                    autoFocus
+                    value={kwDialog.editValue}
+                    onChange={(e) => patchKw({ editValue: e.target.value })}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") { e.preventDefault(); saveKeywordEdit(); }
+                      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); patchKw({ editingId: null, editValue: "" }); }
+                    }}
+                    onBlur={saveKeywordEdit}
+                    disabled={kwDialog.busy}
+                    sx={{ minWidth: 180 }}
+                    InputProps={{ sx: { color: C.text, height: 32, fontSize: "0.85rem" } }}
+                  />
+                ) : (
+                  <Chip
+                    key={k.id}
+                    label={k.keyword}
+                    onClick={() => patchKw({ editingId: k.id, editValue: k.keyword })}
+                    onDelete={() => deleteKeyword(k.id)}
+                    disabled={kwDialog.busy}
+                    sx={{ color: C.text, border: `1px solid ${C.border}`, bgcolor: "transparent" }}
+                  />
+                )
+              ))}
+            </Box>
+          )}
+
+          {kwDialog.error && (
+            <Alert severity="error" sx={{ mt: 2 }} onClose={() => patchKw({ error: "" })}>
+              {kwDialog.error}
+            </Alert>
+          )}
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2.5 }}>
+          <Typography variant="caption" sx={{ color: C.textMuted, mr: "auto" }}>
+            {kwDialog.list.length} keyword{kwDialog.list.length === 1 ? "" : "s"}
+          </Typography>
+          <Button onClick={closeKeywordDialog} disabled={kwDialog.busy} sx={{ textTransform: "none" }}>
+            Cancel
+          </Button>
+          <Button
+            variant="contained"
+            startIcon={<AutoAwesomeIcon sx={{ fontSize: 16 }} />}
+            onClick={confirmGenerate}
+            disabled={
+              kwDialog.loading || kwDialog.busy || kwDialog.editingId !== null ||
+              (kwDialog.list.length === 0 && !parseKeywordInput(kwDialog.input).length)
+            }
+            sx={{ textTransform: "none", fontWeight: 600, bgcolor: "#3b82f6", boxShadow: "none",
+              "&:hover": { bgcolor: "#2563eb", boxShadow: "none" } }}
+          >
+            Generate
+          </Button>
+        </DialogActions>
+      </Dialog>
+
       {/* Generate Newsletters popup — closable via ✕, Esc, or clicking outside.
           Closing only hides it; the run keeps going in the background. */}
       <Dialog open={genPopup.open} onClose={closeGenPopup} maxWidth="xs" fullWidth
@@ -2470,7 +2701,7 @@ const Newsletter = () => {
                 No articles found
               </Typography>
               <Typography variant="body2" sx={{ color: C.textMuted }}>
-                Google News returned no articles for your Newsletter keywords, so nothing was sent to Teams.
+                Google News returned no articles for your keywords, so nothing was sent to Teams.
               </Typography>
             </>
           )}

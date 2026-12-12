@@ -575,10 +575,12 @@ def _run_auto_scrape(task_id: str, keywords: list[str], max_results: int | None 
             db.close()
 
 
-# Which keyword list each Google News trigger reads (Manage Keywords tabs).
+# Which keyword list each Google News trigger reads, and where the user edits it.
 _TRIGGER_POOLS = {
-    "scheduler": ("google_news", "Google News"),   # Teams scheduler webhook
-    "manual":    ("newsletter",  "Newsletter"),    # "Generate Newsletters" button
+    # Teams scheduler webhook — Scraping page → Manage Keywords → Google News
+    "scheduler": ("google_news", "Scraping page → Manage Keywords → Google News"),
+    # "Generate Newsletters" button — keyword popup on the Newsletters page
+    "manual":    ("newsletter",  "the Generate Newsletters popup"),
 }
 
 
@@ -616,12 +618,10 @@ def _start_google_news_run(background_tasks: BackgroundTasks, db: Session, trigg
     from datetime import datetime, timezone
     from db_models import TaskHistory
 
-    pool, tab_name = _TRIGGER_POOLS[trigger]
+    pool, where = _TRIGGER_POOLS[trigger]
     keywords = _pool_keywords(db, pool)
     if not keywords:
-        raise HTTPException(
-            400, f"No keywords in the {tab_name} list — add them under Manage Keywords → {tab_name}"
-        )
+        raise HTTPException(400, f"No keywords to run on — add them in {where}")
 
     max_results = _auto_scrape_max_results(len(keywords))
     logger.info("Google News run (%s, pool=%s): %d keywords, max_results=%d: %s",
@@ -682,8 +682,9 @@ def auto_scrape_google_news(background_tasks: BackgroundTasks, db: Session = Dep
 def generate_newsletters_manual(background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     """
     "Generate Newsletters" button on the Newsletters page (login required via
-    the JWT middleware). Uses Manage Keywords → Newsletter, so manual runs and
-    the Teams scheduler keep separate keyword lists.
+    the JWT middleware). Uses the "newsletter" keyword list, which is managed
+    only in the keyword popup on the Newsletters page (saved before this call),
+    so manual runs and the Teams scheduler keep separate keyword lists.
     """
     # Respect the Scrappa budget like the Scraping page does; the scheduler
     # webhook is left unchanged.

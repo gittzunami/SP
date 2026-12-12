@@ -65,6 +65,8 @@ def add_keywords(body: _KeywordAddBody, db: Session = Depends(get_db)):
         kw = kw.strip()
         if not kw:
             continue
+        if len(kw) > 500:  # scraper_keywords.keyword is VARCHAR(500)
+            raise HTTPException(400, f"Keyword is too long (max 500 characters): {kw[:40]}...")
 
         # Case-insensitive: "Cloud backup" is the same keyword as "cloud backup".
         exists = db.query(ScraperKeyword).filter(
@@ -80,6 +82,39 @@ def add_keywords(body: _KeywordAddBody, db: Session = Depends(get_db)):
             db.flush()
     db.commit()
     return {"added": added}
+
+
+class _KeywordUpdateBody(BaseModel):
+    keyword: str
+
+
+@router.put("/api/keywords/{keyword_id}")
+def update_keyword(body: _KeywordUpdateBody, keyword_id: int = FPath(...), db: Session = Depends(get_db)):
+    """Rename a keyword in place (used by the Newsletter page's keyword popup)."""
+    from sqlalchemy import func
+    from db_models import ScraperKeyword
+    row = db.query(ScraperKeyword).filter(ScraperKeyword.id == keyword_id).first()
+    if not row:
+        raise HTTPException(404, f"Keyword {keyword_id} not found")
+
+    new_kw = body.keyword.strip()
+    if not new_kw:
+        raise HTTPException(400, "Keyword cannot be empty")
+    if len(new_kw) > 500:  # scraper_keywords.keyword is VARCHAR(500)
+        raise HTTPException(400, "Keyword is too long (max 500 characters)")
+
+    # Case-insensitive duplicate check within the same pool, ignoring itself.
+    clash = db.query(ScraperKeyword).filter(
+        func.lower(ScraperKeyword.keyword) == new_kw.lower(),
+        ScraperKeyword.pool == row.pool,
+        ScraperKeyword.id != keyword_id,
+    ).first()
+    if clash:
+        raise HTTPException(409, f"Keyword {new_kw!r} already exists in this list")
+
+    row.keyword = new_kw
+    db.commit()
+    return {"id": row.id, "keyword": row.keyword}
 
 
 @router.delete("/api/keywords/{keyword_id}")
