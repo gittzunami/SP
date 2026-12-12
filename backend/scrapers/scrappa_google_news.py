@@ -70,7 +70,15 @@ def _all_words_present(keyword: str, *fields) -> bool:
     return fuzzy_match(keyword, *fields)
 
 
-def _fetch_page(api_key: str, q: str, lang: str, country: str, page: int, sort: int) -> dict:
+MAX_RATE_LIMIT_RETRIES = 3
+
+
+class FatalScrappaError(RuntimeError):
+    """Account-level failure (bad key, no credits, no access): every keyword would fail the same way."""
+
+
+def _fetch_page(api_key: str, q: str, lang: str, country: str, page: int, sort: int,
+                _attempt: int = 0) -> dict:
     headers = {"x-api-key": api_key}
     params  = {"q": q, "hl": lang, "page": page, "so": sort, "num": PAGE_SIZE}
     if country:
@@ -88,15 +96,17 @@ def _fetch_page(api_key: str, q: str, lang: str, country: str, page: int, sort: 
         ) from exc
 
     if resp.status_code == 401:
-        raise RuntimeError("Scrappa: Invalid API key — check SCRAPPA_API_KEY in .env")
+        raise FatalScrappaError("Scrappa: Invalid API key — check SCRAPPA_API_KEY in .env")
     if resp.status_code == 402:
-        raise RuntimeError("Scrappa: Out of credits — top up at scrappa.co/dashboard")
+        raise FatalScrappaError("Scrappa: Out of credits — top up at scrappa.co/dashboard")
     if resp.status_code == 403:
-        raise RuntimeError("Scrappa: Access denied (403) — your API key may lack required permissions")
+        raise FatalScrappaError("Scrappa: Access denied (403) — your API key may lack required permissions")
     if resp.status_code == 429:
-        logger.warning("Scrappa rate limited — waiting 20s")
+        if _attempt >= MAX_RATE_LIMIT_RETRIES:
+            raise RuntimeError(f"Scrappa: still rate limited after {MAX_RATE_LIMIT_RETRIES} retries")
+        logger.warning("Scrappa rate limited — waiting 20s (retry %d/%d)", _attempt + 1, MAX_RATE_LIMIT_RETRIES)
         time.sleep(20)
-        return _fetch_page(api_key, q, lang, country, page, sort)
+        return _fetch_page(api_key, q, lang, country, page, sort, _attempt + 1)
     if resp.status_code >= 500:
         raise RuntimeError(
             f"Server is on maintenance, Please try again later.|||Scrappa server error {resp.status_code}"
@@ -228,36 +238,84 @@ def run_google_news(keywords: List[str], max_results: int = 50,
     country = DEFAULT_COUNTRY
     sort    = DEFAULT_SORT
 
-    per_kw = max(1, max_results // max(len(keywords), 1))
+    # De-duplicate keywords case-insensitively, keeping the first spelling.
+    unique_kws: list[str] = []
+    seen_kw: set[str] = set()
+    for kw in keywords:
+        k = (kw or "").strip()
+        if k and k.lower() not in seen_kw:
+            seen_kw.add(k.lower())
+            unique_kws.append(k)
+    keywords = unique_kws
+    if not keywords:
+        raise RuntimeError("Google News: no keywords to search")
+
+    # Ceil (not floor) so every keyword gets a fair share of max_results.
+    per_kw = max(1, -(-max_results // len(keywords)))
 
     all_articles:  list = []
     total_requests: int = 0
     seen_urls:      set = set()
+    # Per-keyword outcome, so a keyword that silently returned nothing is visible
+    # in logs, the task result and the Teams card instead of just disappearing.
+    keyword_stats:  dict[str, int] = {}
+    keyword_errors: dict[str, str] = {}
 
-    for kw in keywords:
-        logger.info("Google News [Scrappa]: keyword=%r max=%d", kw, per_kw)
-        articles, reqs = _scrape_keyword(
-            api_key, kw.strip(), per_kw, lang, country, sort, scraped_at
-        )
+    for i, kw in enumerate(keywords):
+        logger.info("Google News [Scrappa]: keyword %d/%d=%r max=%d", i + 1, len(keywords), kw, per_kw)
+        try:
+            articles, reqs = _scrape_keyword(
+                api_key, kw, per_kw, lang, country, sort, scraped_at
+            )
+        except FatalScrappaError as exc:
+            # Every remaining keyword would fail identically — stop, but keep
+            # what was already collected instead of throwing it all away.
+            logger.error("Google News: fatal Scrappa error on %r — stopping: %s", kw, exc)
+            for rest in keywords[i:]:
+                keyword_errors[rest] = str(exc)
+                keyword_stats[rest] = 0
+            break
+        except Exception as exc:
+            # One keyword failing must not cancel the other keywords.
+            logger.error("Google News: keyword %r failed, continuing: %s", kw, exc)
+            keyword_errors[kw] = str(exc).split("|||")[0]
+            keyword_stats[kw] = 0
+            continue
+
         total_requests += reqs
+        added = 0
         for a in articles:
             url = a.get("google_news_url") or a.get("url") or ""
             if url and url not in seen_urls:
                 seen_urls.add(url)
                 all_articles.append(a)
+                added += 1
             elif not url:
                 all_articles.append(a)
+                added += 1
+        keyword_stats[kw] = added
 
+    empty_kws = [k for k, n in keyword_stats.items() if n == 0 and k not in keyword_errors]
     logger.info(
-        "Google News [Scrappa]: %d articles from %d API requests",
+        "Google News [Scrappa]: %d articles from %d API requests | %d/%d keywords with results"
+        " | no results: %s | errors: %s",
         len(all_articles), total_requests,
+        sum(1 for n in keyword_stats.values() if n > 0), len(keywords),
+        empty_kws or "-", list(keyword_errors) or "-",
     )
+
+    # Nothing collected and at least one keyword errored → surface the error
+    # instead of reporting a misleading "0 articles found".
+    if not all_articles and keyword_errors:
+        raise RuntimeError(next(iter(keyword_errors.values())))
 
     payload = {
         "keywords":         keywords,
         "scraped_at":       scraped_at,
         "total_articles":   len(all_articles),
         "articles":         all_articles,
+        "keyword_stats":    keyword_stats,
+        "keyword_errors":   keyword_errors,
         "_scrappa_run_stats": {
             "requests_made":  total_requests,
             "articles_found": len(all_articles),
@@ -269,12 +327,21 @@ def run_google_news(keywords: List[str], max_results: int = 50,
     if db is not None and all_articles:
         try:
             from newsletter_service import send_to_webhook
-            keyword_str = ", ".join(keywords[:3])
-            job = send_to_webhook(db, task_id, keyword_str, all_articles)
+            keyword_str = ", ".join(keywords)
+            job = send_to_webhook(db, task_id, keyword_str, all_articles,
+                                  keyword_stats=keyword_stats, keyword_errors=keyword_errors)
             payload["newsletter_job_id"]  = job.get("job_id")
             payload["webhook_status"]     = job.get("status")
             payload["newsletters_created"] = job.get("newsletters_created", 0)
             payload["teams_sent"]         = job.get("teams_sent", False)
+            payload["newsletter_job_ids"] = job.get("job_ids", [])
+            payload["card_parts"]         = job.get("card_parts", 1)
+            payload["card_parts_sent"]    = job.get("card_parts_sent", 0)
+            if payload["card_parts_sent"] < payload["card_parts"]:
+                payload["webhook_error"] = (
+                    f"Only {payload['card_parts_sent']} of {payload['card_parts']} Teams cards were "
+                    "delivered — check WEBHOOK_URL / Power Automate run history."
+                )
             logger.info(
                 "Google News: webhook triggered — job_id=%s status=%s newsletters=%d",
                 job.get("job_id"), job.get("status"), payload["newsletters_created"],

@@ -63,12 +63,41 @@ def _clean_articles(articles: list[dict]) -> list[dict]:
     return [_clean_article(a) for a in articles]
 
 
-def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles: list[dict]) -> dict:
+def _article_keyword(article: dict, fallback: str = "") -> str:
+    return (
+        article.get("keyword")
+        or article.get("search_query")
+        or (fallback.split(",")[0] if fallback else "General")
+    ).strip()
+
+
+def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles: list[dict],
+                        keyword_stats: dict | None = None,
+                        keyword_errors: dict | None = None,
+                        part: int = 1, total_parts: int = 1,
+                        first_number: int = 1,
+                        keyword_order: list[str] | None = None,
+                        keyword_offsets: dict[str, int] | None = None,
+                        keyword_totals: dict[str, int] | None = None,
+                        card_keyword: str | None = None,
+                        card_index: int | None = None,
+                        card_total: int | None = None) -> dict:
     """
     Build an Adaptive Card for Microsoft Teams via Power Automate.
 
     Each article is rendered as a labelled ToggleInput (checkbox).
     The user selects which articles to keep, then clicks Submit.
+
+    A large run is split into several cards ("parts"), each its own
+    NewsletterJob with its own approval. For a part:
+      first_number     — run-wide number of this card's first article
+      keyword_order    — every keyword of the run, so section numbers match across parts
+      keyword_offsets  — articles of each keyword already shown in earlier parts
+      keyword_totals   — articles of each keyword in the whole run
+
+    Per-keyword cards (card_keyword set): the card holds one keyword only;
+    part/total_parts count that keyword's cards, card_index/card_total count
+    every card of the run.
 
     The card's submit action sends back:
         {
@@ -80,6 +109,43 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
     Power Automate reads those fields and POSTs to /webhook/google-news/response.
     """
 
+    multi = total_parts > 1
+    last_number = first_number + len(articles) - 1
+    keyword_offsets = keyword_offsets or {}
+    keyword_totals = keyword_totals or {}
+
+    is_last_card = (card_index or part) == (card_total or total_parts)
+
+    if card_keyword:
+        kw_total = keyword_totals.get(card_keyword, len(articles))
+        title_text = f"📰 Google News Alert — {card_keyword.title()}"
+        if multi:
+            title_text += f" (Part {part} of {total_parts})"
+        summary = f"**{kw_total} article{'s' if kw_total != 1 else ''} for this keyword**"
+        if multi:
+            summary += f" — this card has **{first_number}–{last_number}**"
+        summary += ". Tick the ones you want saved, then click **Save Selected**."
+        if card_total and card_total > 1:
+            summary += (
+                f"\n\nCard {card_index} of {card_total} in this run · {article_count} articles"
+                + (f" across {len(keyword_stats)} keywords" if keyword_stats else "")
+                + " · each card is saved separately."
+            )
+    else:
+        title_text = "📰 Google News Alert" + (f" — Part {part} of {total_parts}" if multi else "")
+        summary = (
+            f"**{article_count} articles found**"
+            + (f" across **{len(keyword_stats)} keywords**" if keyword_stats else "")
+            + "."
+        )
+        if multi:
+            summary += (
+                f" This card has articles **{first_number}–{last_number}**; the rest are in the"
+                f" other parts. Each part is saved separately — tick and click **Save Selected** on every part."
+            )
+        else:
+            summary += " Tick the ones you want saved, then click **Save Selected**."
+
     body: list[dict] = [
         # ── Header ────────────────────────────────────────────────────────────
         {
@@ -87,18 +153,14 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
             "items": [
                 {
                     "type": "TextBlock",
-                    "text": "📰 Google News Alert",
+                    "text": title_text,
                     "weight": "Bolder",
                     "size": "Large",
                     "wrap": True,
                 },
                 {
                     "type": "TextBlock",
-                    "text": (
-                        f"**{article_count} articles found** across selected keywords — "
-                        f"tick the ones you want saved, then click **Save Selected**.\n\n"
-                        f"Job ID: `{job_id[:8]}…`"
-                    ),
+                    "text": f"{summary}\n\nJob ID: `{job_id[:8]}…`",
                     "wrap": True,
                     "isSubtle": True,
                 },
@@ -115,24 +177,34 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
         },
     ]
 
-    # ── Group articles by keyword (up to 30 articles) ─────────────────────────
-    display_articles = articles[:30]
-
+    # ── Group articles by keyword ─────────────────────────────────────────────
+    # No article cap here: send_to_webhook() already splits large runs into
+    # parts that each fit Teams' card size limit.
     from collections import OrderedDict
     grouped: OrderedDict[str, list[tuple[int, dict]]] = OrderedDict()
 
-    for idx, article in enumerate(display_articles):
-        kw = (
-            article.get("keyword")
-            or article.get("search_query")
-            or (keyword.split(",")[0] if keyword else "General")
-        ).strip()
+    for idx, article in enumerate(articles):
+        kw = _article_keyword(article, keyword)
         if kw not in grouped:
             grouped[kw] = []
         grouped[kw].append((idx, article))
 
+    # Section numbers follow the run's keyword order so they match across parts.
+    order_index = {k: i for i, k in enumerate(keyword_order or [], 1)}
+
     # Render each keyword section with articles listed beneath it
-    for kw_idx, (kw_name, kw_articles) in enumerate(grouped.items(), 1):
+    for local_idx, (kw_name, kw_articles) in enumerate(grouped.items(), 1):
+        kw_idx = order_index.get(kw_name, local_idx)
+        shown_before = keyword_offsets.get(kw_name, 0)
+        kw_total = keyword_totals.get(kw_name, len(kw_articles))
+        if shown_before:
+            span = (f"post {shown_before + 1}" if len(kw_articles) == 1
+                    else f"posts {shown_before + 1}–{shown_before + len(kw_articles)}")
+            count_label = f"continued — {span} of {kw_total}"
+        elif kw_total > len(kw_articles):
+            count_label = f"posts 1–{len(kw_articles)} of {kw_total}, continues in next part"
+        else:
+            count_label = f"{kw_total} posts"
         # Section Heading for Keyword
         body.append({
             "type": "Container",
@@ -142,7 +214,7 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
             "items": [
                 {
                     "type": "TextBlock",
-                    "text": f"📂 **{kw_idx}. {kw_name.title()}** ({len(kw_articles)} posts)",
+                    "text": f"📂 **{kw_idx}. {kw_name.title()}** ({count_label})",
                     "weight": "Bolder",
                     "size": "Medium",
                     "wrap": True,
@@ -151,7 +223,7 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
         })
 
         # Render individual article checkboxes under this keyword
-        for post_num, (global_i, article) in enumerate(kw_articles, 1):
+        for post_num, (global_i, article) in enumerate(kw_articles, shown_before + 1):
             title = (article.get("title") or "").strip() or f"Article {global_i + 1}"
             source = (article.get("source_name") or article.get("source") or "").strip()
             url = (article.get("google_news_url") or article.get("url") or article.get("link") or "").strip()
@@ -173,7 +245,8 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
                 {
                     "type": "Input.Toggle",
                     "id": f"selected_{global_i}",
-                    "title": f"**{post_num}. {title}**",
+                    # Input.Toggle titles don't render markdown — "**" would show literally.
+                    "title": f"{post_num}. {title}",
                     "value": "false",
                     "valueOn": "true",
                     "valueOff": "false",
@@ -210,13 +283,24 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
                 "items": article_body,
             })
 
-    if len(articles) > 30:
+    # ── Keywords that produced nothing — so a missing keyword is never silent ─
+    # Shown once, on the run's last card.
+    keyword_errors = keyword_errors or {}
+    no_results = [k for k, n in (keyword_stats or {}).items() if n == 0 and k not in keyword_errors]
+    if (no_results or keyword_errors) and is_last_card:
+        lines = []
+        if no_results:
+            lines.append(f"**No matching articles ({len(no_results)}):** " + ", ".join(no_results))
+        if keyword_errors:
+            lines.append(f"**Failed ({len(keyword_errors)}):** " + ", ".join(keyword_errors))
         body.append({
             "type": "TextBlock",
-            "text": "⚠️ Display capped at 30 articles due to card size limits.",
+            "text": "\n\n".join(lines),
             "isSubtle": True,
+            "size": "Small",
             "wrap": True,
-            "color": "Warning",
+            "separator": True,
+            "color": "Warning" if keyword_errors else "Default",
         })
 
     # ── Hidden field carrying job_id so Power Automate can route the response ─
@@ -242,7 +326,11 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
         },
         {
             "type": "Action.Submit",
-            "title": "❌ Reject All",
+            "title": (
+                "❌ Reject This Part" if multi
+                else "❌ Reject This Keyword" if card_keyword and (card_total or 1) > 1
+                else "❌ Reject All"
+            ),
             "style": "destructive",
             "data": {
                 "action": "reject",
@@ -360,14 +448,18 @@ def _send_card_payload(payload: dict, target_url: str = "") -> bool:
     return _webhook_via_powershell(payload, target_url=url)
 
 
-def send_to_teams_webhook(job_id: str, keyword: str, article_count: int, articles: list[dict]) -> bool:
-    """Send article selection Adaptive Card directly to Power Automate webhook."""
+def send_to_teams_webhook(job_id: str, keyword: str, article_count: int, articles: list[dict],
+                          **card_kwargs) -> bool:
+    """Send article selection Adaptive Card directly to Power Automate webhook.
+
+    card_kwargs are passed to build_adaptive_card (keyword_stats, part, ...).
+    """
     target_url = settings.WEBHOOK_URL or WEBHOOK_URL
     if not target_url:
         logger.warning("WEBHOOK_URL not set")
         return False
 
-    adaptive_card = build_adaptive_card(job_id, keyword, article_count, articles)
+    adaptive_card = build_adaptive_card(job_id, keyword, article_count, articles, **card_kwargs)
     payload = {"adaptiveCard": adaptive_card}
     logger.info("Sending initial article selection card for job %s to Teams", job_id)
     return _send_card_payload(payload, target_url)
@@ -826,65 +918,273 @@ def filter_articles_by_selection(articles: list[dict], selected_indices: list[in
 #  Step 1: Send scraped articles to webhook
 # ══════════════════════════════════════════════════════════════════════════════
 
-def send_to_webhook(db, task_id: str, keyword: str, articles: list[dict]) -> dict:
+def _card_byte_budget() -> int:
+    """
+    Max JSON size of one card payload. Teams rejects messages over ~28 KB, and
+    Power Automate wraps the card in its own envelope, so stay well below that.
+    Override with TEAMS_CARD_MAX_BYTES in .env.
+    """
+    # 26 KB leaves ~2 KB headroom under Teams' ~28 KB and still fits 25 full
+    # articles with typical Google News links (~23–24 KB).
+    try:
+        return max(4000, int(os.environ.get("TEAMS_CARD_MAX_BYTES", "26000")))
+    except ValueError:
+        return 26000
+
+
+def _card_article_limit() -> int:
+    """Max articles per keyword card (TEAMS_CARD_MAX_ARTICLES in .env, default 25)."""
+    try:
+        return max(1, int(os.environ.get("TEAMS_CARD_MAX_ARTICLES", "25")))
+    except ValueError:
+        return 25
+
+
+def _order_for_cards(articles: list[dict], keyword: str,
+                     keyword_order: list[str] | None) -> list[dict]:
+    """Group by keyword (search order), newest-first within each keyword."""
+    def _date(a: dict) -> str:
+        return a.get("publishedAt") or a.get("published_at") or ""
+
+    rank = {k: i for i, k in enumerate(keyword_order or [])}
+    groups: dict[str, list[dict]] = {}
+    for a in articles:
+        groups.setdefault(_article_keyword(a, keyword), []).append(a)
+    ordered_kws = sorted(groups, key=lambda k: (rank.get(k, len(rank)), list(groups).index(k)))
+    return [a for k in ordered_kws for a in sorted(groups[k], key=_date, reverse=True)]
+
+
+def _split_into_cards(articles: list[dict], keyword: str, article_count: int,
+                      card_kwargs: dict) -> list[list[dict]]:
+    """
+    Cut the ordered articles into consecutive parts whose *rendered* card stays
+    under the byte budget. Measuring the real card (not counting articles) means
+    long titles/URLs just produce more parts instead of a rejected card.
+    """
+    budget = _card_byte_budget()
+
+    def _size(chunk: list[dict]) -> int:
+        # Worst-case header ("Part 99 of 99", "Card 999 of 999", 6-digit
+        # numbers) and the last-card notes while measuring.
+        card = build_adaptive_card("0" * 32, keyword, article_count, chunk,
+                                   part=99, total_parts=99, first_number=999999,
+                                   card_index=999, card_total=999, **card_kwargs)
+        return len(json.dumps({"adaptiveCard": card}, ensure_ascii=False).encode("utf-8"))
+
+    parts: list[list[dict]] = []
+    current: list[dict] = []
+    for a in articles:
+        if current and _size(current + [a]) > budget:
+            parts.append(current)
+            current = []
+        current.append(a)  # one oversized article still gets its own card
+    if current:
+        parts.append(current)
+    return parts
+
+
+def _plan_keyword_cards(ordered: list[dict], keyword: str, article_count: int,
+                        base_kwargs: dict) -> list[tuple[str, list[dict]]]:
+    """
+    One card per keyword. A keyword with more than the article limit (25) is
+    split evenly into the fewest cards that fit (60 → 20/20/20, 26 → 13/13).
+    Each card is then size-checked; if unusually long titles/links push it
+    over Teams' size limit it is split further, so no card is ever rejected.
+    Returns [(keyword, articles_of_this_card), ...] in run order.
+    """
+    from collections import OrderedDict
+    limit = _card_article_limit()
+    groups: "OrderedDict[str, list[dict]]" = OrderedDict()
+    for a in ordered:
+        groups.setdefault(_article_keyword(a, keyword), []).append(a)
+
+    cards: list[tuple[str, list[dict]]] = []
+    for kw, arts in groups.items():
+        n_cards = -(-len(arts) // limit)
+        base, extra = divmod(len(arts), n_cards)
+        start = 0
+        for i in range(n_cards):
+            size = base + (1 if i < extra else 0)
+            chunk = arts[start:start + size]
+            start += size
+            for sub in _split_into_cards(chunk, keyword, article_count,
+                                         {**base_kwargs, "card_keyword": kw}):
+                cards.append((kw, sub))
+    return cards
+
+
+def send_to_webhook(db, task_id: str, keyword: str, articles: list[dict],
+                    keyword_stats: dict | None = None,
+                    keyword_errors: dict | None = None) -> dict:
     """
     Called immediately after Google News scraper finishes.
-    Creates a NewsletterJob record, POSTs Adaptive Card to Power Automate,
-    then waits indefinitely for approval before returning.
+
+    Every article is sent to Teams — nothing is cut. Each keyword gets its own
+    card; a keyword with more than 25 articles gets several ("Encryption —
+    Part 1 of 3"). Each card is its own NewsletterJob with its own job_id, so
+    Power Automate and process_webhook_response() handle each card exactly
+    like a single card today.
     """
     from db_models import NewsletterJob
 
     # Clean null/N/A values before anything touches the data
     articles = _clean_articles(articles)
     logger.info("send_to_webhook: %d articles after cleaning", len(articles))
+    if not articles:
+        raise ValueError("send_to_webhook called with no articles")
 
-    # Sort newest-first and cap at the Adaptive Card display limit. This exact
-    # list/order is what the card shows and indexes as selected_<i>, so it must
-    # also be what raw_articles_json stores — process_webhook_response() later
-    # filters by those same indices, and any mismatch here silently saves the
-    # wrong articles (or ones the user never even saw on the card).
-    sorted_articles = sorted(articles, key=lambda a: a.get("publishedAt") or a.get("published_at") or "", reverse=True)
-    webhook_articles = sorted_articles[:25]
+    keyword_order = list(keyword_stats) if keyword_stats else None
+    ordered = _order_for_cards(articles, keyword, keyword_order)
 
-    job_id = uuid.uuid4().hex
+    # Run-wide per-keyword totals so headings can say "posts 4–6 of 6".
+    keyword_totals: dict[str, int] = {}
+    for a in ordered:
+        k = _article_keyword(a, keyword)
+        keyword_totals[k] = keyword_totals.get(k, 0) + 1
 
-    job = NewsletterJob(
-        job_id=job_id,
-        task_id=task_id,
-        status="pending_approval",
-        keyword=keyword,
-        article_count=len(articles),
-        webhook_sent_at=_now(),
-        raw_articles_json=json.dumps(webhook_articles, ensure_ascii=False),
-        created_at=_now(),
-    )
-    db.add(job)
-    db.commit()
+    base_kwargs = {
+        "keyword_stats": keyword_stats, "keyword_errors": keyword_errors,
+        "keyword_order": keyword_order, "keyword_totals": keyword_totals,
+    }
+    parts = _plan_keyword_cards(ordered, keyword, len(articles), base_kwargs)
+    kw_card_totals: dict[str, int] = {}
+    for kw, _ in parts:
+        kw_card_totals[kw] = kw_card_totals.get(kw, 0) + 1
+    logger.info("send_to_webhook: %d articles, %d keywords → %d card(s) "
+                "(max %d articles / %d bytes per card)",
+                len(articles), len(kw_card_totals), len(parts),
+                _card_article_limit(), _card_byte_budget())
 
-    # Save ALL scraped articles to DB immediately (before user selection)
+    # Save ALL scraped articles to DB once (before user selection)
     try:
         _save_articles_to_db(db, articles, task_id, keyword)
-        logger.info("NewsletterJob %s: %d articles saved to DB", job_id, len(articles))
+        logger.info("Task %s: %d articles saved to DB", (task_id or "")[:8], len(articles))
     except Exception as exc:
-        logger.error("NewsletterJob %s: failed to save articles to DB: %s", job_id, exc)
+        logger.error("Task %s: failed to save articles to DB: %s", (task_id or "")[:8], exc)
+        # A failed flush leaves the session unusable; without this rollback the
+        # job inserts below fail too and no Teams card is sent at all.
+        db.rollback()
 
-    logger.info("NewsletterJob %s created — %d articles, sending Adaptive Card with %d newest", job_id, len(articles), len(webhook_articles))
+    # NewsletterJob.keyword is VARCHAR(255): an over-long value would make the
+    # INSERT fail and no card would be sent at all.
+    job_keyword = keyword if len(keyword) <= 255 else keyword[:252] + "..."
 
-    teams_sent = send_to_teams_webhook(job_id, keyword, len(articles), webhook_articles)
+    jobs = []
+    sent_flags: list[bool] = []
+    shown: dict[str, int] = {}       # articles per keyword already placed on earlier cards
+    kw_card_no: dict[str, int] = {}  # card number within each keyword
+    total = len(parts)
+    for card_no, (card_kw, chunk) in enumerate(parts, 1):
+        kw_card_no[card_kw] = kw_card_no.get(card_kw, 0) + 1
+        job_id = uuid.uuid4().hex
+        # This exact list/order is what the card shows and indexes as
+        # selected_<i>, so it must also be what raw_articles_json stores —
+        # process_webhook_response() later filters by those same indices.
+        job = NewsletterJob(
+            job_id=job_id,
+            task_id=task_id,
+            status="pending_approval",
+            keyword=job_keyword,
+            article_count=len(chunk),
+            webhook_sent_at=_now(),
+            raw_articles_json=json.dumps(chunk, ensure_ascii=False),
+            created_at=_now(),
+        )
+        db.add(job)
+        db.commit()
+        jobs.append(job)
+
+        logger.info("NewsletterJob %s: card %d/%d — %r part %d/%d, %d articles",
+                    job_id, card_no, total, card_kw, kw_card_no[card_kw],
+                    kw_card_totals[card_kw], len(chunk))
+        sent = send_to_teams_webhook(
+            job_id, keyword, len(articles), chunk,
+            card_keyword=card_kw,
+            part=kw_card_no[card_kw], total_parts=kw_card_totals[card_kw],
+            first_number=shown.get(card_kw, 0) + 1,
+            card_index=card_no, card_total=total,
+            keyword_offsets=dict(shown), **base_kwargs,
+        )
+        sent_flags.append(bool(sent))
+        if not sent:
+            logger.error("NewsletterJob %s: card %d/%d was NOT delivered to Teams", job_id, card_no, total)
+
+        shown[card_kw] = shown.get(card_kw, 0) + len(chunk)
+        if card_no < total:
+            time.sleep(1)  # keep the cards arriving in Teams in order
 
     if not WEBHOOK_URL:
-        logger.warning("WEBHOOK_URL not set — job %s created but not sent", job_id)
-        job.status = "pending_approval"
-        job.error = "WEBHOOK_URL not configured in .env"
+        logger.warning("WEBHOOK_URL not set — %d job(s) created but not sent", len(jobs))
+        for job in jobs:
+            job.error = "WEBHOOK_URL not configured in .env"
         db.commit()
 
-    logger.info("Job %s created — returning immediately (approval handled by webhook)", job_id)
-    return {**_job_dict(job), "teams_sent": bool(teams_sent)}
+    logger.info("Task %s: %d/%d card(s) delivered — approval handled per card by webhook",
+                (task_id or "")[:8], sum(sent_flags), total)
+    return {
+        **_job_dict(jobs[0]),
+        "article_count": len(articles),
+        "job_ids": [j.job_id for j in jobs],
+        "card_parts": total,
+        "card_parts_sent": sum(sent_flags),
+        # True only if every part reached Teams — a missing part means missing articles.
+        "teams_sent": bool(sent_flags) and all(sent_flags),
+    }
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  Step 2: Process webhook response (selection submitted from Teams)
 # ══════════════════════════════════════════════════════════════════════════════
+
+_FINAL_JOB_STATUSES = ("completed", "rejected", "failed")
+
+
+def _sync_task_history(db, task_id: str | None, reject_reason: str = "") -> None:
+    """
+    Recompute the run's TaskHistory row from ALL its card parts (NewsletterJobs).
+
+    A run can be split into several cards, each approved separately, so one
+    part's outcome must not overwrite the others:
+      - any part completed       → "completed", items = articles selected across parts
+      - every part rejected/failed → "failed"
+      - otherwise (parts still waiting) → unchanged
+    With a single card this gives the same result as before.
+    """
+    if not task_id:
+        return
+    try:
+        from db_models import NewsletterJob, TaskHistory
+        row = db.query(TaskHistory).filter_by(task_id=task_id).first()
+        if not row:
+            return
+        jobs = db.query(NewsletterJob).filter_by(task_id=task_id).all()
+        completed = [j for j in jobs if j.status == "completed"]
+        all_done = bool(jobs) and all(j.status in _FINAL_JOB_STATUSES for j in jobs)
+
+        if completed:
+            items = 0
+            for j in completed:
+                try:
+                    items += len(json.loads(j.selected_articles_json or "[]"))
+                except ValueError:
+                    pass
+            row.status      = "completed"
+            row.items_count = items
+            row.error       = None
+            row.finished_at = _now()
+        elif all_done:
+            row.status      = "failed"
+            row.error       = (reject_reason or "Rejected by reviewer")[:500]
+            row.finished_at = _now()
+        else:
+            return
+        db.commit()
+        logger.info("TaskHistory %s → %s (%d/%d parts finished)",
+                    task_id[:8], row.status, sum(j.status in _FINAL_JOB_STATUSES for j in jobs), len(jobs))
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Could not update TaskHistory for task %s: %s", task_id[:8], exc)
+
 
 def process_webhook_response(db, job_id: str, approved: bool,
                               reason: str = "",
@@ -926,18 +1226,7 @@ def process_webhook_response(db, job_id: str, approved: bool,
         job.error = reason or "Rejected by reviewer"
         db.commit()
         logger.info("Job %s rejected: %s", job_id, reason)
-        # Update TaskHistory so System Activity shows "failed"
-        if job.task_id:
-            try:
-                from db_models import TaskHistory
-                task_row = db.query(TaskHistory).filter_by(task_id=job.task_id).first()
-                if task_row:
-                    task_row.status      = "failed"
-                    task_row.finished_at = _now()
-                    task_row.error       = (reason or "Rejected by reviewer")[:500]
-                    db.commit()
-            except Exception:
-                pass
+        _sync_task_history(db, job.task_id, reason or "Rejected by reviewer")
         return _job_dict(job)
 
     # ── Approved: filter to selected articles ─────────────────────────────────
@@ -1023,19 +1312,7 @@ def process_webhook_response(db, job_id: str, approved: bool,
         db.commit()
 
         # Update TaskHistory so System Activity shows "completed"
-        if job.task_id:
-            try:
-                from db_models import TaskHistory
-                task_row = db.query(TaskHistory).filter_by(task_id=job.task_id).first()
-                if task_row:
-                    task_row.status      = "completed"
-                    task_row.finished_at = _now()
-                    task_row.items_count = len(selected_articles)
-                    db.commit()
-                    logger.info("TaskHistory %s updated to completed (%d items)",
-                                job.task_id[:8], len(selected_articles))
-            except Exception as exc:
-                logger.warning("Could not update TaskHistory for job %s: %s", job_id, exc)
+        _sync_task_history(db, job.task_id)
 
         return {
             **_job_dict(job),
@@ -1353,7 +1630,11 @@ def _generate_newsletters(db, job_id: str, articles: list[dict],
     newsletters = []
     for article in articles:
         try:
-            nl = _generate_one_newsletter(db, job_id, article, keyword, config)
+            # Each article's own search keyword is its topic; job.keyword is the
+            # whole run's keyword list and would give every newsletter the same,
+            # mixed topic.
+            topic = (article.get("keyword") or article.get("search_query") or keyword or "").strip()
+            nl = _generate_one_newsletter(db, job_id, article, topic, config)
             newsletters.append(nl)
             logger.info("Newsletter generated for article '%s'", article.get("title", "")[:60])
         except Exception as exc:

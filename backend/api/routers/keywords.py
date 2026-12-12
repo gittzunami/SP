@@ -17,9 +17,14 @@ router = APIRouter(tags=["Keywords"])
 
 # ── Pydantic schemas ──────────────────────────────────────────────────────────
 
+# "newsletter" = keywords for the "Generate Newsletters" button (Newsletters page);
+# "google_news" = keywords for the Teams-scheduled Google News run.
+KEYWORD_POOLS = ("shared", "google_news", "auto", "newsletter")
+
+
 class _KeywordAddBody(BaseModel):
     keywords: List[str]
-    pool:     str = "shared"  # "shared" | "google_news" | "auto"
+    pool:     str = "shared"  # one of KEYWORD_POOLS
 
 
 class _KwSelectionBody(BaseModel):
@@ -40,18 +45,20 @@ def list_keywords(db: Session = Depends(get_db)):
     from db_models import ScraperKeyword
     rows = db.query(ScraperKeyword).order_by(ScraperKeyword.created_at).all()
     return {
-        "shared":      [{"id": r.id, "keyword": r.keyword} for r in rows if r.pool == "shared"],
-        "google_news": [{"id": r.id, "keyword": r.keyword} for r in rows if r.pool == "google_news"],
-        "auto":        [{"id": r.id, "keyword": r.keyword} for r in rows if r.pool == "auto"],
+        pool: [{"id": r.id, "keyword": r.keyword} for r in rows if r.pool == pool]
+        for pool in KEYWORD_POOLS
     }
 
 
 @router.post("/api/keywords")
 def add_keywords(body: _KeywordAddBody, db: Session = Depends(get_db)):
+    from sqlalchemy import func
     from db_models import ScraperKeyword
     pool = body.pool.strip().lower()
-    if pool not in ("shared", "google_news", "auto"):
-        pool = "shared"
+    if pool not in KEYWORD_POOLS:
+        # Used to silently fall back to "shared", which put keywords in the
+        # wrong list without telling anyone.
+        raise HTTPException(400, f"Unknown keyword pool {body.pool!r}")
 
     added = []
     for kw in body.keywords:
@@ -59,9 +66,10 @@ def add_keywords(body: _KeywordAddBody, db: Session = Depends(get_db)):
         if not kw:
             continue
 
+        # Case-insensitive: "Cloud backup" is the same keyword as "cloud backup".
         exists = db.query(ScraperKeyword).filter(
-            ScraperKeyword.keyword == kw,
-            ScraperKeyword.pool    == pool,
+            func.lower(ScraperKeyword.keyword) == kw.lower(),
+            ScraperKeyword.pool == pool,
         ).first()
         if not exists:
             db.add(ScraperKeyword(

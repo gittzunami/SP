@@ -1728,7 +1728,8 @@ const Newsletter = () => {
   const [inspectAudience,   setInspectAudience]   = useState(null);
   const [snack,             setSnack]             = useState({ open: false, msg: "", severity: "success" });
 
-  // ── "Generate Newsletters": runs the same flow as the Teams scheduler ───────
+  // ── "Generate Newsletters": same flow as the Teams scheduler, but uses the ──
+  // ── Manage Keywords → Newsletter list instead of the Google News list ──────
   // genRunning tracks the run itself (scrape → Teams card) and is independent
   // of the popup, so closing the popup never affects the flow.
   const [genRunning, setGenRunning] = useState(false);
@@ -1764,7 +1765,7 @@ const Newsletter = () => {
     if (genRunning) return;
     setGenRunning(true);
     try {
-      const res  = await apiFetch(`${API_BASE}/api/webhook/google-news/auto-scrape`, { method: "POST" });
+      const res  = await apiFetch(`${API_BASE}/api/newsletter/generate`, { method: "POST" });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
 
@@ -1787,7 +1788,7 @@ const Newsletter = () => {
           const result = task.result || {};
           const count  = result.total_articles || 0;
           if (task.status === "completed" && count > 0 && result.teams_sent && !result.webhook_error) {
-            setGenPopup((prev) => ({ ...prev, open: true, stage: "sent", articleCount: count }));
+            setGenPopup((prev) => ({ ...prev, open: true, stage: "sent", articleCount: count, cardParts: result.card_parts || 1 }));
             startFastNewsletterRefresh();
           } else if (task.status === "completed" && count === 0) {
             setGenPopup((prev) => ({ ...prev, open: true, stage: "empty", articleCount: 0 }));
@@ -2454,7 +2455,10 @@ const Newsletter = () => {
                 Articles sent on Teams
               </Typography>
               <Typography variant="body2" sx={{ color: C.textMuted }}>
-                {genPopup.articleCount} article{genPopup.articleCount === 1 ? " is" : "s are"} waiting for your approval in Teams.
+                {genPopup.articleCount} article{genPopup.articleCount === 1 ? " is" : "s are"} waiting for your approval in Teams
+                {genPopup.cardParts > 1
+                  ? `, split across ${genPopup.cardParts} cards — approve each card separately.`
+                  : "."}{" "}
                 Approved newsletters will appear here automatically.
               </Typography>
             </>
@@ -2466,7 +2470,7 @@ const Newsletter = () => {
                 No articles found
               </Typography>
               <Typography variant="body2" sx={{ color: C.textMuted }}>
-                Google News returned no articles for the assigned keywords, so nothing was sent to Teams.
+                Google News returned no articles for your Newsletter keywords, so nothing was sent to Teams.
               </Typography>
             </>
           )}

@@ -106,6 +106,12 @@ def _create_run(db: Session, scraper: str, payload: dict, task_id: str, batch_id
             or 0
         )
 
+    # scrape_runs.keyword is VARCHAR(255); a multi-keyword run (e.g. a Google
+    # News run over 16+ keywords) is longer than that and would make PostgreSQL
+    # reject the whole save.
+    if keyword and len(keyword) > 255:
+        keyword = keyword[:252] + "..."
+
     run = ScrapeRun(
         scraper     = scraper,
         keyword     = keyword,

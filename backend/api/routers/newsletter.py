@@ -494,7 +494,21 @@ def get_newsletter_mailchimp_report(
 # ── Auto-scrape Google News (unauthenticated, for MS Teams scheduler) ─────────
 
 
-def _run_auto_scrape(task_id: str, keywords: list[str]) -> None:
+def _auto_scrape_max_results(keyword_count: int) -> int:
+    """
+    Article budget for a scheduled run. Scales with the keyword count: a fixed
+    total split across N keywords (e.g. 20 // 18 = 1) starves every keyword.
+    Override per-keyword with GOOGLE_NEWS_AUTO_PER_KEYWORD in .env.
+    """
+    import os
+    try:
+        per_kw = int(os.environ.get("GOOGLE_NEWS_AUTO_PER_KEYWORD", "5"))
+    except ValueError:
+        per_kw = 5
+    return max(1, per_kw) * max(1, keyword_count)
+
+
+def _run_auto_scrape(task_id: str, keywords: list[str], max_results: int | None = None) -> None:
     """Background task: scrape Google News for all keywords, then trigger webhook flow."""
     from datetime import datetime, timezone
     from db_models import TaskHistory
@@ -505,7 +519,7 @@ def _run_auto_scrape(task_id: str, keywords: list[str]) -> None:
     try:
         result = run_google_news(
             keywords=keywords,
-            max_results=20,
+            max_results=max_results or _auto_scrape_max_results(len(keywords)),
             task_id=task_id,
             db=db,
         )
@@ -561,45 +575,71 @@ def _run_auto_scrape(task_id: str, keywords: list[str]) -> None:
             db.close()
 
 
-@router.post("/api/webhook/google-news/auto-scrape", tags=["Webhooks"])
-def auto_scrape_google_news(background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+# Which keyword list each Google News trigger reads (Manage Keywords tabs).
+_TRIGGER_POOLS = {
+    "scheduler": ("google_news", "Google News"),   # Teams scheduler webhook
+    "manual":    ("newsletter",  "Newsletter"),    # "Generate Newsletters" button
+}
+
+
+def _pool_keywords(db: Session, pool: str) -> list[str]:
+    """Keywords of one pool, oldest first, de-duplicated case-insensitively."""
+    from db_models import ScraperKeyword
+    rows = (
+        db.query(ScraperKeyword)
+        .filter(ScraperKeyword.pool == pool)
+        .order_by(ScraperKeyword.created_at, ScraperKeyword.id)
+        .all()
+    )
+    keywords: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        kw = (row.keyword or "").strip()
+        if kw and kw.lower() not in seen:
+            seen.add(kw.lower())
+            keywords.append(kw)
+    return keywords
+
+
+def _start_google_news_run(background_tasks: BackgroundTasks, db: Session, trigger: str) -> dict:
     """
-    Unauthenticated endpoint for MS Teams scheduler.
-    Scrapes Google News for all keywords assigned to google_news,
-    then triggers the normal webhook → approval → newsletter flow.
+    Shared starter for both triggers: load the trigger's keyword list, register
+    the task, and run scrape → Teams card → approval → newsletters in the
+    background.
+
+    Keywords come from the pool only, never from scraper_keyword_selections:
+    those rows are per-card ticks for manual Scraping-page runs, are not updated
+    when a keyword is added to the pool, and can point at keywords from other
+    pools that the Google News UI never shows.
     """
     import uuid
     from datetime import datetime, timezone
-    from db_models import ScraperKeywordSelection, ScraperKeyword, TaskHistory
-    import database
+    from db_models import TaskHistory
 
-    # Fetch all keywords assigned to google_news
-    selections = (
-        db.query(ScraperKeywordSelection)
-        .filter(ScraperKeywordSelection.scraper == "google_news")
-        .all()
-    )
-    if not selections:
-        raise HTTPException(400, "No keywords assigned to Google News")
-
-    keyword_ids = [s.keyword_id for s in selections]
-    keywords = [
-        row.keyword for row in
-        db.query(ScraperKeyword)
-        .filter(ScraperKeyword.id.in_(keyword_ids))
-        .all()
-    ]
+    pool, tab_name = _TRIGGER_POOLS[trigger]
+    keywords = _pool_keywords(db, pool)
     if not keywords:
-        raise HTTPException(400, "No keywords found for Google News")
+        raise HTTPException(
+            400, f"No keywords in the {tab_name} list — add them under Manage Keywords → {tab_name}"
+        )
+
+    max_results = _auto_scrape_max_results(len(keywords))
+    logger.info("Google News run (%s, pool=%s): %d keywords, max_results=%d: %s",
+                trigger, pool, len(keywords), max_results, keywords)
 
     # Create task
     task_id = uuid.uuid4().hex
     now = datetime.now(tz=timezone.utc)
 
+    # Task history shows where the run came from and every keyword it used.
+    kw_label = ("[Newsletter] " if trigger == "manual" else "") + ", ".join(keywords)
+    if len(kw_label) > 255:  # TaskHistory.keyword is VARCHAR(255)
+        kw_label = kw_label[:252] + "..."
+
     try:
         db.add(TaskHistory(
             task_id=task_id, scraper="google_news", status="running",
-            started_at=now, keyword=", ".join(keywords[:3]),
+            started_at=now, keyword=kw_label,
         ))
         db.commit()
     except Exception as exc:
@@ -616,12 +656,51 @@ def auto_scrape_google_news(background_tasks: BackgroundTasks, db: Session = Dep
     except Exception:
         pass
 
-    background_tasks.add_task(_run_auto_scrape, task_id, keywords)
+    background_tasks.add_task(_run_auto_scrape, task_id, keywords, max_results)
 
     return {
         "status": "started",
         "task_id": task_id,
+        "trigger": trigger,
+        "pool": pool,
         "keywords": keywords,
         "keyword_count": len(keywords),
-        "max_results": 20,
+        "max_results": max_results,
     }
+
+
+@router.post("/api/webhook/google-news/auto-scrape", tags=["Webhooks"])
+def auto_scrape_google_news(background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    """
+    Unauthenticated endpoint for the MS Teams scheduler.
+    Uses Manage Keywords → Google News.
+    """
+    return _start_google_news_run(background_tasks, db, "scheduler")
+
+
+@router.post("/api/newsletter/generate")
+def generate_newsletters_manual(background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    """
+    "Generate Newsletters" button on the Newsletters page (login required via
+    the JWT middleware). Uses Manage Keywords → Newsletter, so manual runs and
+    the Teams scheduler keep separate keyword lists.
+    """
+    # Respect the Scrappa budget like the Scraping page does; the scheduler
+    # webhook is left unchanged.
+    try:
+        from services.spending_service import get_scraper_budget_status, SCRAPER_TOOL
+        tool = SCRAPER_TOOL.get("google_news", "google_news")
+        bs = get_scraper_budget_status(db).get(tool, {})
+        if bs.get("is_blocked"):
+            reason = (
+                "no budget allocated — set one in Cost Governance"
+                if bs.get("no_budget") else
+                f"budget limit reached ({bs.get('pct', 0):.1f}% of ${bs.get('budget_usd', 0):.2f})"
+            )
+            raise HTTPException(400, f"Google News is blocked: {reason}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Budget check for manual newsletter run failed: %s", exc)
+
+    return _start_google_news_run(background_tasks, db, "manual")
