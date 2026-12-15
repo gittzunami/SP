@@ -1108,6 +1108,12 @@ def send_to_webhook(db, task_id: str, keyword: str, articles: list[dict],
         sent_flags.append(bool(sent))
         if not sent:
             logger.error("NewsletterJob %s: card %d/%d was NOT delivered to Teams", job_id, card_no, total)
+            # Marks the card's articles as never shown to anyone, so the next
+            # Google News run may collect them again (services/google_news_state).
+            # Status stays pending_approval: if the card did arrive after all,
+            # approving it still works and clears this error.
+            job.error = "Teams card was not delivered"
+            db.commit()
 
         shown[card_kw] = shown.get(card_kw, 0) + len(chunk)
         if card_no < total:

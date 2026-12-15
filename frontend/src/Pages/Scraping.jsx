@@ -82,13 +82,16 @@ const SCRAPER_DEFS = [
   },
   {
     key: "google_news", name: "Google News", endpoint: "/api/run/google-news", pool: "google_news",
+    // No date picker: the backend only collects articles published since each
+    // keyword's last scrape (max 5 days back) — same rule as the Teams
+    // scheduler and the Newsletter page's Generate button.
+    noDate: true, autoSince: true,
     fields: [
       { id: "max_results", label: "Max Articles", type: "number", default: 50 },
     ],
-    buildPayload: (fv, keyword, sinceDate) => ({
+    buildPayload: (fv, keyword) => ({
       keywords:    [keyword],
       max_results: Number(fv.max_results) || 50,
-      ...(sinceDate ? { since_date: sinceDate } : {}),
     }),
   },
   {
@@ -750,10 +753,18 @@ const Scraping = () => {
     return pool.filter((kw) => kwIds.includes(kw.id));
   };
 
+  // Date picker is needed unless every scraper in this run has no date filter
+  // (Google News picks its own "since last scrape" date).
+  const runDefs = modal.mode === "single"
+    ? SCRAPER_DEFS.filter((d) => d.key === modal.scraperKey)
+    : SCRAPER_DEFS.filter((d) => cards[d.key]?.enabled);
+  const dateNeeded  = runDefs.length === 0 || runDefs.some((d) => !d.noDate);
+  const autoSinceOn = runDefs.some((d) => d.autoSince);
+
   const isRunDisabled = (() => {
     if (submitting) return true;
     const _def = modal.scraperKey ? SCRAPER_DEFS.find((d) => d.key === modal.scraperKey) : null;
-    if (!runDate && !(modal.mode === "single" && _def?.noDate)) return true;
+    if (!runDate && dateNeeded) return true;
     if (modal.mode === "all") {
       if (!maxItems || maxItems < 1) return true;
       const enabled = SCRAPER_DEFS.filter((d) => cards[d.key]?.enabled);
@@ -1434,8 +1445,14 @@ const Scraping = () => {
             );
           })()}
 
-          {/* Date filter — hidden for scrapers that don't support since_date */}
-          {!(modal.mode === "single" && activeDef?.noDate) && (
+          {autoSinceOn && (
+            <Typography variant="caption" sx={{ color: C.textMuted, display: "block", mt: 1 }}>
+              Google News only collects articles published since each keyword's last scrape (at most 5 days back).
+            </Typography>
+          )}
+
+          {/* Date filter — hidden when no scraper in this run uses since_date */}
+          {dateNeeded && (
             <Box sx={{ mt: 1 }}>
               <Box sx={{ display: "flex", alignItems: "center", gap: 0.8, mb: 0.8 }}>
                 <CalendarTodayIcon sx={{ fontSize: 13, color: C.textMuted }} />
@@ -1471,7 +1488,7 @@ const Scraping = () => {
             Cancel
           </Button>
           <Tooltip title={isRunDisabled && !submitting
-            ? !runDate
+            ? !runDate && dateNeeded
               ? "Select a date to run"
               : modal.mode === "all"
               ? "Every active source must have at least one keyword selected"

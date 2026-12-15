@@ -173,9 +173,18 @@ def _scrape_keyword(
     country:    str,
     sort:       int,
     scraped_at: str,
+    cutoff:     datetime | None = None,
 ) -> tuple[list, int]:
+    """
+    cutoff: only articles published at/after this time are kept (the keyword's
+    last scrape, see services/google_news_state). Results come newest first,
+    so paging stops at the first page whose dated articles are all older.
+    """
+    from services.google_news_state import parse_article_date
+
     api_q, _ = _build_query(keyword)
-    logger.info("Scrappa query: %r | fuzzy keyword: %s", api_q, keyword)
+    logger.info("Scrappa query: %r | fuzzy keyword: %s | since: %s",
+                api_q, keyword, cutoff.isoformat() if cutoff else "-")
 
     # max_r None = no limit: keep paging until Google News runs out of results
     # (empty pages, or pages with nothing new). MAX_PAGES is only a safety stop.
@@ -216,8 +225,18 @@ def _scrape_keyword(
             break
 
         new_count = 0
+        dated = older = 0
         for raw in articles:
             global_pos  += 1
+            if cutoff is not None:
+                published = (parse_article_date(raw.get("iso_date"))
+                             or parse_article_date(raw.get("published_at"))
+                             or parse_article_date(raw.get("date")))
+                if published is not None:
+                    dated += 1
+                    if published < cutoff:
+                        older += 1
+                        continue   # published before the last scrape
             stories_text = " ".join(s.get("title", "") for s in (raw.get("stories") or []))
             if _all_words_present(keyword, raw.get("title", ""), raw.get("snippet", ""), stories_text):
                 collected.append(_normalise(raw, global_pos, keyword, scraped_at))
@@ -234,6 +253,11 @@ def _scrape_keyword(
         if _full():
             break
 
+        if cutoff is not None and dated and older == dated:
+            logger.info("  Page %d: every article is older than the last scrape (%s) — stopping.",
+                        page, cutoff.isoformat())
+            break
+
         page += 1
         time.sleep(0.5)
 
@@ -248,7 +272,8 @@ def run_google_news(keywords: List[str], max_results: int | None = 50,
     extended with max_results (None = no limit per keyword).
     """
     api_key    = _get_api_key()
-    scraped_at = datetime.now(tz=timezone.utc).isoformat()
+    run_started = datetime.now(tz=timezone.utc)
+    scraped_at = run_started.isoformat()
 
     lang    = DEFAULT_LANGUAGE
     country = DEFAULT_COUNTRY
@@ -269,6 +294,22 @@ def run_google_news(keywords: List[str], max_results: int | None = 50,
     # Ceil (not floor) so every keyword gets a fair share of max_results.
     per_kw = None if max_results is None else max(1, -(-max_results // len(keywords)))
 
+    # "Last scraped" date per keyword, shared by the manual run, the Teams
+    # scheduler and the Generate Newsletters button. Needs the DB; without it
+    # nothing is filtered.
+    cutoffs: dict = {}
+    if db is not None:
+        from services.google_news_state import get_cutoffs
+        cutoffs = get_cutoffs(db, keywords, now=run_started)
+        for k, c in cutoffs.items():
+            logger.info("Google News: %r — only articles published since %s", k, c.isoformat())
+
+    # Links already delivered to Teams by an earlier run (failed cards excluded).
+    delivered: set = set()
+    if db is not None:
+        from services.google_news_state import delivered_urls
+        delivered = delivered_urls(db, now=run_started)
+
     all_articles:  list = []
     total_requests: int = 0
     seen_urls:      set = set()
@@ -282,7 +323,8 @@ def run_google_news(keywords: List[str], max_results: int | None = 50,
                     per_kw if per_kw is not None else "no limit")
         try:
             articles, reqs = _scrape_keyword(
-                api_key, kw, per_kw, lang, country, sort, scraped_at
+                api_key, kw, per_kw, lang, country, sort, scraped_at,
+                cutoff=cutoffs.get(kw),
             )
         except FatalScrappaError as exc:
             # Every remaining keyword would fail identically — stop, but keep
@@ -300,6 +342,17 @@ def run_google_news(keywords: List[str], max_results: int | None = 50,
             continue
 
         total_requests += reqs
+
+        # Safety net: drop links an earlier run already delivered to Teams
+        # (e.g. a story Google re-dates, or an article without a readable date).
+        if delivered and articles:
+            before = len(articles)
+            articles = [a for a in articles
+                        if (a.get("google_news_url") or a.get("url") or "") not in delivered]
+            if len(articles) < before:
+                logger.info("Google News: %r — skipped %d article(s) already sent to Teams earlier",
+                            kw, before - len(articles))
+
         added = 0
         for a in articles:
             url = a.get("google_news_url") or a.get("url") or ""
@@ -333,6 +386,7 @@ def run_google_news(keywords: List[str], max_results: int | None = 50,
         "articles":         all_articles,
         "keyword_stats":    keyword_stats,
         "keyword_errors":   keyword_errors,
+        "keyword_since":    {k: c.isoformat() for k, c in cutoffs.items()},
         "_scrappa_run_stats": {
             "requests_made":  total_requests,
             "articles_found": len(all_articles),
@@ -370,5 +424,18 @@ def run_google_news(keywords: List[str], max_results: int | None = 50,
         logger.warning("Google News: no articles returned — skipping webhook")
     else:
         logger.warning("Google News: no DB session — skipping webhook")
+
+    # Move each keyword's "last scraped" time to this run's start — only when
+    # nothing was lost: no new articles, or every Teams card was delivered.
+    # Keywords that errored keep their old time, so the next run retries them.
+    if db is not None and (not all_articles or payload.get("teams_sent")):
+        from services.google_news_state import mark_scraped
+        done = [k for k in keywords if k not in keyword_errors]
+        mark_scraped(db, done, run_started)
+        logger.info("Google News: last-scraped time set to %s for %d keyword(s)",
+                    scraped_at, len(done))
+    elif db is not None:
+        logger.warning("Google News: Teams delivery incomplete — last-scraped times NOT moved, "
+                       "the next run will look at the same period again")
 
     return payload

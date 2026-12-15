@@ -1836,8 +1836,18 @@ const Newsletter = () => {
 
   // Enter saves, and the field's blur that follows would save again: guard it.
   const kwEditSavingRef = useRef(false);
+  // Esc cancels; the blur some browsers fire as the field unmounts must not save.
+  const kwEditCancelledRef = useRef(false);
+  const startKeywordEdit = (k) => {
+    kwEditCancelledRef.current = false;
+    patchKw({ editingId: k.id, editValue: k.keyword });
+  };
+  const cancelKeywordEdit = () => {
+    kwEditCancelledRef.current = true;
+    patchKw({ editingId: null, editValue: "" });
+  };
   const saveKeywordEdit = async () => {
-    if (kwEditSavingRef.current) return;
+    if (kwEditSavingRef.current || kwEditCancelledRef.current) return;
     const { editingId, editValue, list } = kwDialog;
     const value = editValue.trim();
     const original = list.find((k) => k.id === editingId);
@@ -2600,9 +2610,13 @@ const Newsletter = () => {
               placeholder="Add keywords, comma separated — e.g. cloud backup, school IT, ransomware"
               value={kwDialog.input}
               onChange={(e) => patchKw({ input: e.target.value })}
-              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addKeywordsFromInput(); } }}
-              disabled={kwDialog.loading || kwDialog.busy}
-              InputProps={{ sx: { color: C.text } }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") { e.preventDefault(); if (!kwDialog.busy) addKeywordsFromInput(); }
+              }}
+              disabled={kwDialog.loading}
+              // readOnly (not disabled) while saving, so the box keeps focus and
+              // the user can keep typing right after pressing Enter.
+              InputProps={{ readOnly: kwDialog.busy, sx: { color: C.text } }}
             />
             <Button
               variant="outlined"
@@ -2635,18 +2649,20 @@ const Newsletter = () => {
                     onChange={(e) => patchKw({ editValue: e.target.value })}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") { e.preventDefault(); saveKeywordEdit(); }
-                      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); patchKw({ editingId: null, editValue: "" }); }
+                      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancelKeywordEdit(); }
                     }}
                     onBlur={saveKeywordEdit}
-                    disabled={kwDialog.busy}
                     sx={{ minWidth: 180 }}
-                    InputProps={{ sx: { color: C.text, height: 32, fontSize: "0.85rem" } }}
+                    // readOnly (not disabled) while saving: disabling drops focus,
+                    // so after an error (e.g. duplicate) Esc would close the popup
+                    // instead of cancelling the edit.
+                    InputProps={{ readOnly: kwDialog.busy, sx: { color: C.text, height: 32, fontSize: "0.85rem" } }}
                   />
                 ) : (
                   <Chip
                     key={k.id}
                     label={k.keyword}
-                    onClick={() => patchKw({ editingId: k.id, editValue: k.keyword })}
+                    onClick={() => startKeywordEdit(k)}
                     onDelete={() => deleteKeyword(k.id)}
                     disabled={kwDialog.busy}
                     sx={{ color: C.text, border: `1px solid ${C.border}`, bgcolor: "transparent" }}
