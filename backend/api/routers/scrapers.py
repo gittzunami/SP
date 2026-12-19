@@ -208,7 +208,19 @@ def _filter_by_date(scraper: str, result: dict, since_date: str) -> dict:
 
 # ── Task factory ──────────────────────────────────────────────────────────────
 
-def _make_task(scraper: str, initial_status: str = "queued") -> str:
+def _ensure_batch(cfg, batch_id: str | None = None) -> str:
+    """
+    Every run belongs to a batch. Keeps the batch_id the caller sent (the
+    Scraping page sends one per Run click); otherwise uses `batch_id` (shared by
+    a multi-scraper request) or makes a new one. Same format as the
+    auto-scheduler: uuid4().hex.
+    """
+    bid = getattr(cfg, "batch_id", None) or batch_id or uuid.uuid4().hex
+    cfg.batch_id = bid
+    return bid
+
+
+def _make_task(scraper: str, initial_status: str = "queued", batch_id: str | None = None) -> str:
     tid = uuid.uuid4().hex
     now = datetime.now(tz=timezone.utc)
     state.task_registry[tid] = {
@@ -219,6 +231,7 @@ def _make_task(scraper: str, initial_status: str = "queued") -> str:
         "finished_at": None,
         "result":      None,
         "error":       None,
+        "batch_id":    batch_id,
     }
     try:
         db = database.SessionLocal() if database.SessionLocal else None
@@ -227,6 +240,7 @@ def _make_task(scraper: str, initial_status: str = "queued") -> str:
             db.add(TaskHistory(
                 task_id=tid, scraper=scraper, status=initial_status,
                 started_at=now, finished_at=None, keyword=None, items_count=0, error=None,
+                batch_id=batch_id,
             ))
             db.commit()
             db.close()
@@ -293,6 +307,7 @@ def _run_scraper(task_id: str, scraper: str, cfg) -> None:
             result = mod.run_google_news(
                 keywords=cfg.keywords, max_results=cfg.max_results,
                 task_id=task_id, db=spend_db,
+                batch_id=getattr(cfg, "batch_id", None),
             )
         else:
             result = mod.run(cfg)
@@ -584,6 +599,8 @@ def _run_all_auto_scrape_parallel(task_specs: list[tuple[str, str, Any]], batch_
              summary="Run any combination of scrapers in one request")
 def run_all(body: RunRequest, background_tasks: BackgroundTasks):
     task_ids: List[str] = []
+    # One batch for everything in this request (unless the caller sent one).
+    batch_id = uuid.uuid4().hex
     for name, cfg in [
         ("reddit",        body.reddit),
         ("edugeek",       body.edugeek),
@@ -595,89 +612,101 @@ def run_all(body: RunRequest, background_tasks: BackgroundTasks):
         ("quora",         body.quora),
     ]:
         if cfg is not None:
-            tid = _make_task(name)
+            bid = _ensure_batch(cfg, batch_id)
+            tid = _make_task(name, batch_id=bid)
             background_tasks.add_task(_run_scraper, tid, name, cfg)
             task_ids.append(tid)
     if not task_ids:
         raise HTTPException(400, "No scraper config provided.")
-    return RunResponse(message=f"{len(task_ids)} scraper(s) queued.", task_ids=task_ids)
+    return RunResponse(message=f"{len(task_ids)} scraper(s) queued.", task_ids=task_ids, batch_id=batch_id)
 
 
 @router.post("/api/run/reddit")
 def run_reddit(cfg: RedditConfig, background_tasks: BackgroundTasks):
-    tid = _make_task("reddit")
+    bid = _ensure_batch(cfg)
+    tid = _make_task("reddit", batch_id=bid)
     background_tasks.add_task(_run_scraper, tid, "reddit", cfg)
-    return {"message": "Reddit scraper queued.", "task_id": tid}
+    return {"message": "Reddit scraper queued.", "task_id": tid, "batch_id": bid}
 
 
 @router.post("/api/run/tiktok")
 def run_tiktok(cfg: TikTokConfig, background_tasks: BackgroundTasks):
-    tid = _make_task("tiktok")
+    bid = _ensure_batch(cfg)
+    tid = _make_task("tiktok", batch_id=bid)
     background_tasks.add_task(_run_scraper, tid, "tiktok", cfg)
-    return {"message": "TikTok scraper queued.", "task_id": tid}
+    return {"message": "TikTok scraper queued.", "task_id": tid, "batch_id": bid}
 
 
 @router.post("/api/run/edugeek")
 def run_edugeek(cfg: EduGeekConfig, background_tasks: BackgroundTasks):
-    tid = _make_task("edugeek")
+    bid = _ensure_batch(cfg)
+    tid = _make_task("edugeek", batch_id=bid)
     background_tasks.add_task(_run_scraper, tid, "edugeek", cfg)
-    return {"message": "EduGeek scraper queued.", "task_id": tid}
+    return {"message": "EduGeek scraper queued.", "task_id": tid, "batch_id": bid}
 
 
 @router.post("/api/run/stackexchange")
 def run_stackexchange(cfg: StackExchangeConfig, background_tasks: BackgroundTasks):
-    tid = _make_task("stackexchange")
+    bid = _ensure_batch(cfg)
+    tid = _make_task("stackexchange", batch_id=bid)
     background_tasks.add_task(_run_scraper, tid, "stackexchange", cfg)
-    return {"message": "StackExchange scraper queued.", "task_id": tid}
+    return {"message": "StackExchange scraper queued.", "task_id": tid, "batch_id": bid}
 
 
 @router.post("/api/run/autodesk")
 def run_autodesk(cfg: AutodeskConfig, background_tasks: BackgroundTasks):
-    tid = _make_task("autodesk")
+    bid = _ensure_batch(cfg)
+    tid = _make_task("autodesk", batch_id=bid)
     background_tasks.add_task(_run_scraper, tid, "autodesk", cfg)
-    return {"message": "Autodesk Community scraper queued.", "task_id": tid}
+    return {"message": "Autodesk Community scraper queued.", "task_id": tid, "batch_id": bid}
 
 
 @router.post("/api/run/twitter")
 def run_twitter(cfg: TwitterConfig, background_tasks: BackgroundTasks):
-    tid = _make_task("twitter")
+    bid = _ensure_batch(cfg)
+    tid = _make_task("twitter", batch_id=bid)
     background_tasks.add_task(_run_scraper, tid, "twitter", cfg)
-    return {"message": "Twitter scraper queued.", "task_id": tid}
+    return {"message": "Twitter scraper queued.", "task_id": tid, "batch_id": bid}
 
 
 @router.post("/api/run/instagram")
 def run_instagram(cfg: InstagramConfig, background_tasks: BackgroundTasks):
-    tid = _make_task("instagram")
+    bid = _ensure_batch(cfg)
+    tid = _make_task("instagram", batch_id=bid)
     background_tasks.add_task(_run_scraper, tid, "instagram", cfg)
-    return {"message": "Instagram scraper queued.", "task_id": tid}
+    return {"message": "Instagram scraper queued.", "task_id": tid, "batch_id": bid}
 
 
 @router.post("/api/run/google-news")
 def run_google_news(cfg: GoogleNewsConfig, background_tasks: BackgroundTasks):
-    tid = _make_task("google_news")
+    bid = _ensure_batch(cfg)
+    tid = _make_task("google_news", batch_id=bid)
     background_tasks.add_task(_run_scraper, tid, "google_news", cfg)
-    return {"message": "Google News scraper queued.", "task_id": tid}
+    return {"message": "Google News scraper queued.", "task_id": tid, "batch_id": bid}
 
 
 @router.post("/api/run/spiceworks")
 def run_spiceworks(cfg: SpiceworksConfig, background_tasks: BackgroundTasks):
-    tid = _make_task("spiceworks")
+    bid = _ensure_batch(cfg)
+    tid = _make_task("spiceworks", batch_id=bid)
     background_tasks.add_task(_run_scraper, tid, "spiceworks", cfg)
-    return {"message": "Spiceworks scraper queued.", "task_id": tid}
+    return {"message": "Spiceworks scraper queued.", "task_id": tid, "batch_id": bid}
 
 
 @router.post("/api/run/quora")
 def run_quora(cfg: QuoraConfig, background_tasks: BackgroundTasks):
-    tid = _make_task("quora")
+    bid = _ensure_batch(cfg)
+    tid = _make_task("quora", batch_id=bid)
     background_tasks.add_task(_run_scraper, tid, "quora", cfg)
-    return {"message": "Quora scraper queued.", "task_id": tid}
+    return {"message": "Quora scraper queued.", "task_id": tid, "batch_id": bid}
 
 
 @router.post("/api/run/facebook")
 def run_facebook(cfg: FacebookConfig, background_tasks: BackgroundTasks):
-    tid = _make_task("facebook")
+    bid = _ensure_batch(cfg)
+    tid = _make_task("facebook", batch_id=bid)
     background_tasks.add_task(_run_scraper, tid, "facebook", cfg)
-    return {"message": "Facebook Groups scraper queued.", "task_id": tid}
+    return {"message": "Facebook Groups scraper queued.", "task_id": tid, "batch_id": bid}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -874,7 +903,7 @@ async def auto_scrape_all(
                         keyword=keyword, group_url=group_url,
                         max_posts=max_items, since_date=since_date, batch_id=batch_id,
                     )
-                    tid = _make_task(scraper)
+                    tid = _make_task(scraper, batch_id=batch_id)
                     task_specs.append((tid, scraper, cfg))
                     all_task_ids.append(tid)
 
@@ -883,7 +912,7 @@ async def auto_scrape_all(
                     keyword=keyword, max_posts=max_items,
                     max_comments=max_items * 2, since_date=since_date, batch_id=batch_id,
                 )
-                tid = _make_task(scraper)
+                tid = _make_task(scraper, batch_id=batch_id)
                 task_specs.append((tid, scraper, cfg))
                 all_task_ids.append(tid)
 
@@ -892,14 +921,14 @@ async def auto_scrape_all(
                     keyword=keyword, max_items=max_items,
                     max_replies=max_items * 2, since_date=since_date, batch_id=batch_id,
                 )
-                tid = _make_task(scraper)
+                tid = _make_task(scraper, batch_id=batch_id)
                 task_specs.append((tid, scraper, cfg))
                 all_task_ids.append(tid)
 
             elif scraper == "quora":
                 # Quora has no date filter
                 cfg = QuoraConfig(keyword=keyword, max_results=max_items, batch_id=batch_id)
-                tid = _make_task(scraper)
+                tid = _make_task(scraper, batch_id=batch_id)
                 task_specs.append((tid, scraper, cfg))
                 all_task_ids.append(tid)
 
@@ -908,7 +937,7 @@ async def auto_scrape_all(
                     keyword=keyword, max_results=max_items,
                     since_date=since_date, batch_id=batch_id,
                 )
-                tid = _make_task(scraper)
+                tid = _make_task(scraper, batch_id=batch_id)
                 task_specs.append((tid, scraper, cfg))
                 all_task_ids.append(tid)
 
@@ -917,7 +946,7 @@ async def auto_scrape_all(
                     keyword=keyword, max_per_site=max_items,
                     max_answers=max_items * 2, since_date=since_date, batch_id=batch_id,
                 )
-                tid = _make_task(scraper)
+                tid = _make_task(scraper, batch_id=batch_id)
                 task_specs.append((tid, scraper, cfg))
                 all_task_ids.append(tid)
 
@@ -926,7 +955,7 @@ async def auto_scrape_all(
                     keyword=keyword, max_posts=max_items,
                     max_replies=max_items * 2, since_date=since_date, batch_id=batch_id,
                 )
-                tid = _make_task(scraper)
+                tid = _make_task(scraper, batch_id=batch_id)
                 task_specs.append((tid, scraper, cfg))
                 all_task_ids.append(tid)
 
@@ -935,7 +964,7 @@ async def auto_scrape_all(
                     keywords=[keyword], max_tweets=max_items,
                     since_date=since_date, batch_id=batch_id,
                 )
-                tid = _make_task(scraper)
+                tid = _make_task(scraper, batch_id=batch_id)
                 task_specs.append((tid, scraper, cfg))
                 all_task_ids.append(tid)
 

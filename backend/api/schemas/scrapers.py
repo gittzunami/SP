@@ -266,3 +266,4 @@ class ScheduleRequest(BaseModel):
 class RunResponse(BaseModel):
     message:  str
     task_ids: List[str]
+    batch_id: Optional[str] = None

@@ -19,6 +19,8 @@ if DB_AVAILABLE:
         id                = Column(Integer,     primary_key=True)
         job_id            = Column(String(64),  nullable=False, unique=True, index=True)
         task_id           = Column(String(64),  nullable=True,  index=True)
+        # Run that produced this card (same id as scrape_runs.batch_id)
+        batch_id          = Column(String(64),  nullable=True)
         status            = Column(String(30),  nullable=False, default="pending_approval")
         keyword           = Column(String(255), nullable=True)
         article_count     = Column(Integer,     default=0)

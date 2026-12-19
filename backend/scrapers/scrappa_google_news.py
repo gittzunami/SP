@@ -265,7 +265,7 @@ def _scrape_keyword(
 
 
 def run_google_news(keywords: List[str], max_results: int | None = 50,
-                    task_id: str = "", db=None) -> dict:
+                    task_id: str = "", db=None, batch_id: str | None = None) -> dict:
     """
     Entry point called by _run_scraper in main.py.
     Same interface as the old apify_google_news.run_google_news,
@@ -387,6 +387,7 @@ def run_google_news(keywords: List[str], max_results: int | None = 50,
         "keyword_stats":    keyword_stats,
         "keyword_errors":   keyword_errors,
         "keyword_since":    {k: c.isoformat() for k, c in cutoffs.items()},
+        "batch_id":         batch_id,
         "_scrappa_run_stats": {
             "requests_made":  total_requests,
             "articles_found": len(all_articles),
@@ -400,7 +401,8 @@ def run_google_news(keywords: List[str], max_results: int | None = 50,
             from newsletter_service import send_to_webhook
             keyword_str = ", ".join(keywords)
             job = send_to_webhook(db, task_id, keyword_str, all_articles,
-                                  keyword_stats=keyword_stats, keyword_errors=keyword_errors)
+                                  keyword_stats=keyword_stats, keyword_errors=keyword_errors,
+                                  batch_id=batch_id)
             payload["newsletter_job_id"]  = job.get("job_id")
             payload["webhook_status"]     = job.get("status")
             payload["newsletters_created"] = job.get("newsletters_created", 0)

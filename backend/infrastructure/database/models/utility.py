@@ -39,6 +39,8 @@ if DB_AVAILABLE:
         keyword     = Column(String(255), nullable=True)
         items_count = Column(Integer,     default=0)
         error       = Column(Text,        nullable=True)
+        # Run that started this task (same id as scrape_runs.batch_id)
+        batch_id    = Column(String(64),  nullable=True)
 
     class ScraperKeyword(Base):
         __tablename__  = "scraper_keywords"

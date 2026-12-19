@@ -520,10 +520,17 @@ def delete_saved_prompt(
 #  Batch Inspection & Manual Map-Reduce Endpoints (Zero-Auth & Authenticated)
 # ══════════════════════════════════════════════════════════════════════════════
 
+# Smart Brain never analyses Google News (it goes to the newsletter flow instead).
+_SMART_BRAIN_EXCLUDED = "google_news"
+
+
 def _list_batches_impl(db: Session) -> dict:
     from db_models import ScrapeRun
 
-    runs = db.query(ScrapeRun).filter(ScrapeRun.batch_id.isnot(None)).order_by(ScrapeRun.scraped_at.desc()).all()
+    # Google News runs have batch ids too, but Smart Brain never uses Google News.
+    runs = (db.query(ScrapeRun)
+              .filter(ScrapeRun.batch_id.isnot(None), ScrapeRun.scraper != _SMART_BRAIN_EXCLUDED)
+              .order_by(ScrapeRun.scraped_at.desc()).all())
     if not runs:
         return {"total_batches": 0, "batches": []}
 
@@ -570,14 +577,18 @@ def _execute_batch_smart_brain(db: Session, batch_id: str | None = None, custom_
 
     # If batch_id is omitted or "latest", auto-detect the most recent scrape batch in DB
     if not batch_id or str(batch_id).strip().lower() in ("", "latest", "none", "null"):
-        latest_run = db.query(ScrapeRun).filter(ScrapeRun.batch_id.isnot(None)).order_by(ScrapeRun.scraped_at.desc()).first()
+        latest_run = (db.query(ScrapeRun)
+                        .filter(ScrapeRun.batch_id.isnot(None), ScrapeRun.scraper != _SMART_BRAIN_EXCLUDED)
+                        .order_by(ScrapeRun.scraped_at.desc()).first())
         if not latest_run:
             raise HTTPException(status_code=404, detail="No scrape batches found in database.")
         batch_id = latest_run.batch_id
         logger.info("Auto-detected latest batch_id: %s", batch_id)
 
     # 1. Fetch all runs matching this batch
-    runs = db.query(ScrapeRun).filter(ScrapeRun.batch_id == batch_id).all()
+    runs = (db.query(ScrapeRun)
+              .filter(ScrapeRun.batch_id == batch_id, ScrapeRun.scraper != _SMART_BRAIN_EXCLUDED)
+              .all())
     if not runs:
         raise HTTPException(status_code=404, detail=f"No scrape runs found for batch_id: {batch_id}")
 

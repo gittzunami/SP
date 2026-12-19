@@ -514,7 +514,8 @@ def _auto_scrape_max_results(keyword_count: int) -> int | None:
     return per_kw * max(1, keyword_count)
 
 
-def _run_auto_scrape(task_id: str, keywords: list[str], max_results: int | None = None) -> None:
+def _run_auto_scrape(task_id: str, keywords: list[str], max_results: int | None = None,
+                     batch_id: str | None = None) -> None:
     """Background task: scrape Google News for all keywords, then trigger webhook flow."""
     from datetime import datetime, timezone
     from db_models import TaskHistory
@@ -528,6 +529,7 @@ def _run_auto_scrape(task_id: str, keywords: list[str], max_results: int | None 
             max_results=max_results,
             task_id=task_id,
             db=db,
+            batch_id=batch_id,
         )
         logger.info(
             "Auto-scrape completed for task %s — %d articles",
@@ -644,8 +646,9 @@ def _start_google_news_run(background_tasks: BackgroundTasks, db: Session, trigg
     logger.info("Google News run (%s, pool=%s): %d keywords, max_results=%s: %s",
                 trigger, pool, len(keywords), max_results, keywords)
 
-    # Create task
+    # Create task. Each run is its own batch (same format as the auto-scheduler).
     task_id = uuid.uuid4().hex
+    batch_id = uuid.uuid4().hex
     now = datetime.now(tz=timezone.utc)
 
     # Task history shows where the run came from and every keyword it used.
@@ -656,7 +659,7 @@ def _start_google_news_run(background_tasks: BackgroundTasks, db: Session, trigg
     try:
         db.add(TaskHistory(
             task_id=task_id, scraper="google_news", status="running",
-            started_at=now, keyword=kw_label,
+            started_at=now, keyword=kw_label, batch_id=batch_id,
         ))
         db.commit()
     except Exception as exc:
@@ -668,16 +671,17 @@ def _start_google_news_run(background_tasks: BackgroundTasks, db: Session, trigg
         state.task_registry[task_id] = {
             "task_id": task_id, "scraper": "google_news", "status": "running",
             "started_at": now.isoformat(), "finished_at": None,
-            "result": None, "error": None,
+            "result": None, "error": None, "batch_id": batch_id,
         }
     except Exception:
         pass
 
-    background_tasks.add_task(_run_auto_scrape, task_id, keywords, max_results)
+    background_tasks.add_task(_run_auto_scrape, task_id, keywords, max_results, batch_id)
 
     return {
         "status": "started",
         "task_id": task_id,
+        "batch_id": batch_id,
         "trigger": trigger,
         "pool": pool,
         "keywords": keywords,

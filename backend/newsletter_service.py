@@ -1015,7 +1015,8 @@ def _plan_keyword_cards(ordered: list[dict], keyword: str, article_count: int,
 
 def send_to_webhook(db, task_id: str, keyword: str, articles: list[dict],
                     keyword_stats: dict | None = None,
-                    keyword_errors: dict | None = None) -> dict:
+                    keyword_errors: dict | None = None,
+                    batch_id: str | None = None) -> dict:
     """
     Called immediately after Google News scraper finishes.
 
@@ -1057,7 +1058,7 @@ def send_to_webhook(db, task_id: str, keyword: str, articles: list[dict],
 
     # Save ALL scraped articles to DB once (before user selection)
     try:
-        _save_articles_to_db(db, articles, task_id, keyword)
+        _save_articles_to_db(db, articles, task_id, keyword, batch_id=batch_id)
         logger.info("Task %s: %d articles saved to DB", (task_id or "")[:8], len(articles))
     except Exception as exc:
         logger.error("Task %s: failed to save articles to DB: %s", (task_id or "")[:8], exc)
@@ -1083,6 +1084,7 @@ def send_to_webhook(db, task_id: str, keyword: str, articles: list[dict],
         job = NewsletterJob(
             job_id=job_id,
             task_id=task_id,
+            batch_id=batch_id,
             status="pending_approval",
             keyword=job_keyword,
             article_count=len(chunk),
@@ -1590,7 +1592,7 @@ def handle_teams_submission(db, raw_body: dict) -> dict:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _save_articles_to_db(db, articles: list[dict],
-                          task_id: str, keyword: str) -> None:
+                          task_id: str, keyword: str, batch_id: str | None = None) -> None:
     """Reuse existing db_writer logic for Google News."""
     try:
         from services.db_writer import save_google_news
@@ -1611,7 +1613,7 @@ def _save_articles_to_db(db, articles: list[dict],
             "total_articles": len(enriched_articles),
             "articles": enriched_articles,
         }
-        save_google_news(db, payload, task_id)
+        save_google_news(db, payload, task_id, batch_id=batch_id)
     except Exception as exc:
         logger.error("Failed to save articles to DB: %s", exc)
         raise
@@ -1870,6 +1872,7 @@ def _job_dict(job) -> dict:
     return {
         "job_id": job.job_id,
         "task_id": job.task_id,
+        "batch_id": getattr(job, "batch_id", None),
         "status": job.status,
         "keyword": job.keyword,
         "article_count": job.article_count,
