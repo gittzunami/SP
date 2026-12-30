@@ -1766,9 +1766,9 @@ const Newsletter = () => {
   // Keywords live in the "newsletter" pool (scraper_keywords) so they persist.
   const KW_POOL = "newsletter";
   // "Articles per keyword" for this button only (the Teams scheduler is not
-  // affected). Empty = no limit. Remembered in user preferences.
+  // affected). Empty = the maximum. Remembered in user preferences.
   const LIMIT_PREF = "nl_generate_per_keyword_limit";
-  const MAX_PER_KEYWORD = 1250; // scraper safety stop: 50 pages × 25 results
+  const MAX_PER_KEYWORD = 25; // same cap as the backend (scrappa_google_news.MAX_PER_KEYWORD)
   const [kwDialog, setKwDialog] = useState({
     open: false, loading: false, busy: false, error: "",
     list: [], input: "", editingId: null, editValue: "", limit: "",
@@ -1790,7 +1790,9 @@ const Newsletter = () => {
         loadNewsletterKeywords(),
         getPref(LIMIT_PREF, ""),
       ]);
-      patchKw({ list, limit: String(savedLimit ?? ""), loading: false });
+      // A limit saved before the 25 cap existed can be higher — bring it down.
+      const limit = Number(savedLimit) > MAX_PER_KEYWORD ? MAX_PER_KEYWORD : savedLimit;
+      patchKw({ list, limit: String(limit ?? ""), loading: false });
     } catch (e) {
       patchKw({ loading: false, error: e.message || "Could not load keywords." });
     }
@@ -1802,7 +1804,7 @@ const Newsletter = () => {
   const parseKeywordInput = (text) =>
     text.split(/[,\n]/).map((k) => k.trim()).filter(Boolean);
 
-  // "" → null (no limit); a whole number 1–1250 → that number; else → NaN (invalid).
+  // "" → null (the maximum); a whole number 1–25 → that number; else → NaN (invalid).
   const parseLimit = (text) => {
     const t = String(text ?? "").trim();
     if (!t) return null;
@@ -1904,7 +1906,7 @@ const Newsletter = () => {
     }
     const limit = parseLimit(kwDialog.limit);
     if (Number.isNaN(limit)) {
-      patchKw({ error: `Articles per keyword must be a whole number from 1 to ${MAX_PER_KEYWORD}, or empty for no limit.` });
+      patchKw({ error: `Articles per keyword must be a whole number from 1 to ${MAX_PER_KEYWORD}, or empty for ${MAX_PER_KEYWORD}.` });
       return;
     }
     setPref(LIMIT_PREF, limit == null ? "" : String(limit)); // remember for next time
@@ -2683,8 +2685,8 @@ const Newsletter = () => {
             error={limitInvalid}
             helperText={limitInvalid
               ? `Enter a number from 1 to ${MAX_PER_KEYWORD}, or leave empty`
-              : "Same limit for every keyword. Leave empty for no limit."}
-            placeholder="No limit"
+              : `Newest articles first. Leave empty for the maximum (${MAX_PER_KEYWORD}).`}
+            placeholder={String(MAX_PER_KEYWORD)}
             inputProps={{ inputMode: "numeric", pattern: "[0-9]*" }}
             InputLabelProps={{ shrink: true, sx: { color: C.textMuted } }}
             InputProps={{ sx: { color: C.text } }}
@@ -2740,7 +2742,7 @@ const Newsletter = () => {
               <Typography sx={{ color: C.text, fontWeight: 700, fontSize: "1.05rem", mb: 0.75 }}>
                 Article collection started on {genPopup.keywordCount} keyword{genPopup.keywordCount === 1 ? "" : "s"}
                 {" · "}
-                {genPopup.perKeywordLimit ? `up to ${genPopup.perKeywordLimit} per keyword` : "no limit"}
+                {`up to ${genPopup.perKeywordLimit ?? MAX_PER_KEYWORD} per keyword`}
               </Typography>
               <Typography variant="body2" sx={{ color: C.textMuted }}>
                 You can close this. We'll let you know when the articles are sent to Teams.

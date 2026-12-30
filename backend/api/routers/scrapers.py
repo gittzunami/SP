@@ -249,6 +249,12 @@ def _make_task(scraper: str, initial_status: str = "queued", batch_id: str | Non
     return tid
 
 
+def _join_keywords(keywords: List[str]) -> str:
+    """All keywords of a Google News run as one label (keyword columns are VARCHAR(255))."""
+    label = ", ".join(keywords or [])
+    return label if len(label) <= 255 else label[:252] + "..."
+
+
 # ── Background task runner ────────────────────────────────────────────────────
 
 def _run_scraper(task_id: str, scraper: str, cfg) -> None:
@@ -346,6 +352,7 @@ def _run_scraper(task_id: str, scraper: str, cfg) -> None:
                     keyword = (cfg.keywords or [""])[0]
 
                 if scraper == "google_news":
+                    keyword = _join_keywords(cfg.keywords)
                     from services.spending_service import record_scrappa_spend
                     scrappa_stats = result.get("_scrappa_run_stats") or {}
                     record_scrappa_spend(
@@ -415,6 +422,8 @@ def _run_scraper(task_id: str, scraper: str, cfg) -> None:
         keyword = getattr(cfg, "keyword", "") or ""
         if not keyword and hasattr(cfg, "keywords"):
             keyword = (getattr(cfg, "keywords", None) or [""])[0]
+        if scraper == "google_news":
+            keyword = _join_keywords(cfg.keywords)
         items = result.get("items_saved_to_db") or (
             _scraped_counts.get("total_posts") or _scraped_counts.get("total_tweets") or
             _scraped_counts.get("total_articles") or _scraped_counts.get("total_questions") or

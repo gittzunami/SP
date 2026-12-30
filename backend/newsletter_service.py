@@ -76,7 +76,6 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
                         keyword_errors: dict | None = None,
                         part: int = 1, total_parts: int = 1,
                         first_number: int = 1,
-                        keyword_order: list[str] | None = None,
                         keyword_offsets: dict[str, int] | None = None,
                         keyword_totals: dict[str, int] | None = None,
                         card_keyword: str | None = None,
@@ -88,16 +87,19 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
     Each article is rendered as a labelled ToggleInput (checkbox).
     The user selects which articles to keep, then clicks Submit.
 
-    A large run is split into several cards ("parts"), each its own
-    NewsletterJob with its own approval. For a part:
-      first_number     — run-wide number of this card's first article
-      keyword_order    — every keyword of the run, so section numbers match across parts
-      keyword_offsets  — articles of each keyword already shown in earlier parts
+    A run is split into several cards, each its own NewsletterJob with its own
+    approval (see _plan_cards):
       keyword_totals   — articles of each keyword in the whole run
+      card_index/card_total — position of this card in the run
 
-    Per-keyword cards (card_keyword set): the card holds one keyword only;
-    part/total_parts count that keyword's cards, card_index/card_total count
-    every card of the run.
+    Single-keyword card (card_keyword set): normally holds the whole keyword.
+    Only if a keyword is too big for one Teams card does it get several:
+      part/total_parts — this card's position among that keyword's cards
+      first_number     — number of this card's first article within the keyword
+      keyword_offsets  — articles of the keyword already shown on earlier cards
+
+    Shared card (card_keyword None): several small keywords, each complete and
+    under its own heading.
 
     The card's submit action sends back:
         {
@@ -132,19 +134,18 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
                 + " · each card is saved separately."
             )
     else:
-        title_text = "📰 Google News Alert" + (f" — Part {part} of {total_parts}" if multi else "")
+        kw_names = list(dict.fromkeys(_article_keyword(a, keyword) for a in articles))
+        title_text = f"📰 Google News Alert — {len(kw_names)} Keywords"
         summary = (
-            f"**{article_count} articles found**"
-            + (f" across **{len(keyword_stats)} keywords**" if keyword_stats else "")
-            + "."
+            f"**{len(articles)} articles** for: " + ", ".join(k.title() for k in kw_names)
+            + ". Tick the ones you want saved, then click **Save Selected**."
         )
-        if multi:
+        if card_total and card_total > 1:
             summary += (
-                f" This card has articles **{first_number}–{last_number}**; the rest are in the"
-                f" other parts. Each part is saved separately — tick and click **Save Selected** on every part."
+                f"\n\nCard {card_index} of {card_total} in this run · {article_count} articles"
+                + (f" across {len(keyword_stats)} keywords" if keyword_stats else "")
+                + " · each card is saved separately."
             )
-        else:
-            summary += " Tick the ones you want saved, then click **Save Selected**."
 
     body: list[dict] = [
         # ── Header ────────────────────────────────────────────────────────────
@@ -189,12 +190,8 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
             grouped[kw] = []
         grouped[kw].append((idx, article))
 
-    # Section numbers follow the run's keyword order so they match across parts.
-    order_index = {k: i for i, k in enumerate(keyword_order or [], 1)}
-
     # Render each keyword section with articles listed beneath it
-    for local_idx, (kw_name, kw_articles) in enumerate(grouped.items(), 1):
-        kw_idx = order_index.get(kw_name, local_idx)
+    for kw_idx, (kw_name, kw_articles) in enumerate(grouped.items(), 1):
         shown_before = keyword_offsets.get(kw_name, 0)
         kw_total = keyword_totals.get(kw_name, len(kw_articles))
         if shown_before:
@@ -204,7 +201,7 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
         elif kw_total > len(kw_articles):
             count_label = f"posts 1–{len(kw_articles)} of {kw_total}, continues in next part"
         else:
-            count_label = f"{kw_total} posts"
+            count_label = f"{kw_total} post{'s' if kw_total != 1 else ''}"
         # Section Heading for Keyword
         body.append({
             "type": "Container",
@@ -329,6 +326,7 @@ def build_adaptive_card(job_id: str, keyword: str, article_count: int, articles:
             "title": (
                 "❌ Reject This Part" if multi
                 else "❌ Reject This Keyword" if card_keyword and (card_total or 1) > 1
+                else "❌ Reject This Card" if (card_total or 1) > 1
                 else "❌ Reject All"
             ),
             "style": "destructive",
@@ -933,7 +931,7 @@ def _card_byte_budget() -> int:
 
 
 def _card_article_limit() -> int:
-    """Max articles per keyword card (TEAMS_CARD_MAX_ARTICLES in .env, default 25)."""
+    """Max articles per card (TEAMS_CARD_MAX_ARTICLES in .env, default 25)."""
     try:
         return max(1, int(os.environ.get("TEAMS_CARD_MAX_ARTICLES", "25")))
     except ValueError:
@@ -954,27 +952,29 @@ def _order_for_cards(articles: list[dict], keyword: str,
     return [a for k in ordered_kws for a in sorted(groups[k], key=_date, reverse=True)]
 
 
+def _card_size(chunk: list[dict], keyword: str, article_count: int, card_kwargs: dict) -> int:
+    """
+    Bytes of the *rendered* card. Uses the worst-case header ("Part 99 of 99",
+    "Card 999 of 999", 6-digit numbers) and the last-card notes.
+    """
+    card = build_adaptive_card("0" * 32, keyword, article_count, chunk,
+                               part=99, total_parts=99, first_number=999999,
+                               card_index=999, card_total=999, **card_kwargs)
+    return len(json.dumps({"adaptiveCard": card}, ensure_ascii=False).encode("utf-8"))
+
+
 def _split_into_cards(articles: list[dict], keyword: str, article_count: int,
                       card_kwargs: dict) -> list[list[dict]]:
     """
-    Cut the ordered articles into consecutive parts whose *rendered* card stays
+    Cut one keyword's articles into consecutive parts whose rendered card stays
     under the byte budget. Measuring the real card (not counting articles) means
     long titles/URLs just produce more parts instead of a rejected card.
     """
     budget = _card_byte_budget()
-
-    def _size(chunk: list[dict]) -> int:
-        # Worst-case header ("Part 99 of 99", "Card 999 of 999", 6-digit
-        # numbers) and the last-card notes while measuring.
-        card = build_adaptive_card("0" * 32, keyword, article_count, chunk,
-                                   part=99, total_parts=99, first_number=999999,
-                                   card_index=999, card_total=999, **card_kwargs)
-        return len(json.dumps({"adaptiveCard": card}, ensure_ascii=False).encode("utf-8"))
-
     parts: list[list[dict]] = []
     current: list[dict] = []
     for a in articles:
-        if current and _size(current + [a]) > budget:
+        if current and _card_size(current + [a], keyword, article_count, card_kwargs) > budget:
             parts.append(current)
             current = []
         current.append(a)  # one oversized article still gets its own card
@@ -983,34 +983,62 @@ def _split_into_cards(articles: list[dict], keyword: str, article_count: int,
     return parts
 
 
-def _plan_keyword_cards(ordered: list[dict], keyword: str, article_count: int,
-                        base_kwargs: dict) -> list[tuple[str, list[dict]]]:
+def _plan_cards(ordered: list[dict], keyword: str, article_count: int,
+                base_kwargs: dict) -> list[list[dict]]:
     """
-    One card per keyword. A keyword with more than the article limit (25) is
-    split evenly into the fewest cards that fit (60 → 20/20/20, 26 → 13/13).
-    Each card is then size-checked; if unusually long titles/links push it
-    over Teams' size limit it is split further, so no card is ever rejected.
-    Returns [(keyword, articles_of_this_card), ...] in run order.
+    Plan the run's cards with as few cards as practical:
+
+      - Small keywords share a card, up to the article limit (25) and Teams'
+        size limit. A keyword is never split to fill up a card: if it doesn't
+        fit completely it goes to another card.
+      - Keywords are placed biggest first, each on the fullest card it still
+        fits on, so the order can differ from the keyword list.
+      - Only a keyword that can't fit on a card of its own is split (more
+        articles than the limit, or unusually long titles/links). Its cards
+        are not shared with other keywords.
+
+    Returns the articles of each card. Cards, and the keywords inside a card,
+    follow the run's keyword order.
     """
-    from collections import OrderedDict
-    limit = _card_article_limit()
-    groups: "OrderedDict[str, list[dict]]" = OrderedDict()
+    limit, budget = _card_article_limit(), _card_byte_budget()
+    groups: dict[str, list[dict]] = {}
     for a in ordered:
         groups.setdefault(_article_keyword(a, keyword), []).append(a)
+    rank = {kw: i for i, kw in enumerate(groups)}
 
-    cards: list[tuple[str, list[dict]]] = []
-    for kw, arts in groups.items():
-        n_cards = -(-len(arts) // limit)
-        base, extra = divmod(len(arts), n_cards)
-        start = 0
-        for i in range(n_cards):
-            size = base + (1 if i < extra else 0)
-            chunk = arts[start:start + size]
-            start += size
-            for sub in _split_into_cards(chunk, keyword, article_count,
-                                         {**base_kwargs, "card_keyword": kw}):
-                cards.append((kw, sub))
-    return cards
+    split: list[tuple[int, list[dict]]] = []   # (rank, articles) — parts of oversized keywords
+    shared: list[list[str]] = []               # keywords of each shareable card
+
+    def _articles(kws: list[str]) -> list[dict]:
+        return [a for kw in sorted(kws, key=rank.get) for a in groups[kw]]
+
+    def _fits(kws: list[str]) -> bool:
+        arts = _articles(kws)
+        kwargs = {**base_kwargs, "card_keyword": kws[0] if len(kws) == 1 else None}
+        return len(arts) <= limit and _card_size(arts, keyword, article_count, kwargs) <= budget
+
+    for kw in sorted(groups, key=lambda k: -len(groups[k])):
+        if not _fits([kw]):
+            arts = groups[kw]
+            # Even split into the fewest cards that fit (26 → 13/13).
+            n_cards = -(-len(arts) // limit)
+            base, extra = divmod(len(arts), n_cards)
+            start = 0
+            for i in range(n_cards):
+                size = base + (1 if i < extra else 0)
+                for part in _split_into_cards(arts[start:start + size], keyword, article_count,
+                                              {**base_kwargs, "card_keyword": kw}):
+                    split.append((rank[kw], part))
+                start += size
+            continue
+        candidates = [c for c in shared if _fits(c + [kw])]
+        if candidates:
+            max(candidates, key=lambda c: len(_articles(c))).append(kw)
+        else:
+            shared.append([kw])
+
+    cards = split + [(min(rank[k] for k in kws), _articles(kws)) for kws in shared]
+    return [arts for _, arts in sorted(cards, key=lambda c: c[0])]
 
 
 def send_to_webhook(db, task_id: str, keyword: str, articles: list[dict],
@@ -1020,11 +1048,10 @@ def send_to_webhook(db, task_id: str, keyword: str, articles: list[dict],
     """
     Called immediately after Google News scraper finishes.
 
-    Every article is sent to Teams — nothing is cut. Each keyword gets its own
-    card; a keyword with more than 25 articles gets several ("Encryption —
-    Part 1 of 3"). Each card is its own NewsletterJob with its own job_id, so
-    Power Automate and process_webhook_response() handle each card exactly
-    like a single card today.
+    Every article is sent to Teams — nothing is cut. Small keywords share a
+    card, up to 25 articles per card (see _plan_cards). Each card is its own
+    NewsletterJob with its own job_id, so Power Automate and
+    process_webhook_response() handle each card independently.
     """
     from db_models import NewsletterJob
 
@@ -1045,12 +1072,14 @@ def send_to_webhook(db, task_id: str, keyword: str, articles: list[dict],
 
     base_kwargs = {
         "keyword_stats": keyword_stats, "keyword_errors": keyword_errors,
-        "keyword_order": keyword_order, "keyword_totals": keyword_totals,
+        "keyword_totals": keyword_totals,
     }
-    parts = _plan_keyword_cards(ordered, keyword, len(articles), base_kwargs)
+    parts = _plan_cards(ordered, keyword, len(articles), base_kwargs)
+    card_kws = [list(dict.fromkeys(_article_keyword(a, keyword) for a in chunk)) for chunk in parts]
     kw_card_totals: dict[str, int] = {}
-    for kw, _ in parts:
-        kw_card_totals[kw] = kw_card_totals.get(kw, 0) + 1
+    for kws in card_kws:
+        for kw in kws:
+            kw_card_totals[kw] = kw_card_totals.get(kw, 0) + 1
     logger.info("send_to_webhook: %d articles, %d keywords → %d card(s) "
                 "(max %d articles / %d bytes per card)",
                 len(articles), len(kw_card_totals), len(parts),
@@ -1075,8 +1104,13 @@ def send_to_webhook(db, task_id: str, keyword: str, articles: list[dict],
     shown: dict[str, int] = {}       # articles per keyword already placed on earlier cards
     kw_card_no: dict[str, int] = {}  # card number within each keyword
     total = len(parts)
-    for card_no, (card_kw, chunk) in enumerate(parts, 1):
-        kw_card_no[card_kw] = kw_card_no.get(card_kw, 0) + 1
+    for card_no, (kws, chunk) in enumerate(zip(card_kws, parts), 1):
+        for kw in kws:
+            kw_card_no[kw] = kw_card_no.get(kw, 0) + 1
+        # Only a single-keyword card can be one of several parts; keywords on a
+        # shared card are always complete.
+        card_kw = kws[0] if len(kws) == 1 else None
+        part, part_total = (kw_card_no[card_kw], kw_card_totals[card_kw]) if card_kw else (1, 1)
         job_id = uuid.uuid4().hex
         # This exact list/order is what the card shows and indexes as
         # selected_<i>, so it must also be what raw_articles_json stores —
@@ -1096,14 +1130,13 @@ def send_to_webhook(db, task_id: str, keyword: str, articles: list[dict],
         db.commit()
         jobs.append(job)
 
-        logger.info("NewsletterJob %s: card %d/%d — %r part %d/%d, %d articles",
-                    job_id, card_no, total, card_kw, kw_card_no[card_kw],
-                    kw_card_totals[card_kw], len(chunk))
+        logger.info("NewsletterJob %s: card %d/%d — %s part %d/%d, %d articles",
+                    job_id, card_no, total, kws, part, part_total, len(chunk))
         sent = send_to_teams_webhook(
             job_id, keyword, len(articles), chunk,
             card_keyword=card_kw,
-            part=kw_card_no[card_kw], total_parts=kw_card_totals[card_kw],
-            first_number=shown.get(card_kw, 0) + 1,
+            part=part, total_parts=part_total,
+            first_number=shown.get(card_kw, 0) + 1 if card_kw else 1,
             card_index=card_no, card_total=total,
             keyword_offsets=dict(shown), **base_kwargs,
         )
@@ -1117,7 +1150,9 @@ def send_to_webhook(db, task_id: str, keyword: str, articles: list[dict],
             job.error = "Teams card was not delivered"
             db.commit()
 
-        shown[card_kw] = shown.get(card_kw, 0) + len(chunk)
+        for a in chunk:
+            k = _article_keyword(a, keyword)
+            shown[k] = shown.get(k, 0) + 1
         if card_no < total:
             time.sleep(1)  # keep the cards arriving in Teams in order
 

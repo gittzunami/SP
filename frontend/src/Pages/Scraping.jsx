@@ -85,13 +85,15 @@ const SCRAPER_DEFS = [
     // No date picker: the backend only collects articles published since each
     // keyword's last scrape (max 5 days back) — same rule as the Teams
     // scheduler and the Newsletter page's Generate button.
-    noDate: true, autoSince: true,
+    // oneRun: all keywords go in a single request, so small keywords can share
+    // a Teams card. max_results is the budget for the whole run.
+    noDate: true, autoSince: true, oneRun: true,
     fields: [
-      { id: "max_results", label: "Max Articles", type: "number", default: 50 },
+      { id: "max_results", label: "Articles per keyword (max 25)", type: "number", default: 25, max: 25 },
     ],
-    buildPayload: (fv, keyword) => ({
-      keywords:    [keyword],
-      max_results: Number(fv.max_results) || 50,
+    buildPayload: (fv, keywords) => ({
+      keywords,
+      max_results: Math.min(Number(fv.max_results) || 25, 25) * keywords.length,
     }),
   },
   {
@@ -774,7 +776,8 @@ const Scraping = () => {
     if (modal.mode === "single") {
       if (modal.scraperKey === "facebook" && fbSelectedGroups.length === 0) return true;
       const hasInvalidField = (_def?.fields || []).some(
-        (f) => f.type === "number" && Number(formValues[f.id] ?? 0) < 1
+        (f) => f.type === "number" &&
+          (Number(formValues[f.id] ?? 0) < 1 || (f.max && Number(formValues[f.id]) > f.max))
       );
       return hasInvalidField || getSelectedKwObjects(modal.scraperKey || "").length === 0;
     }
@@ -832,8 +835,11 @@ const Scraping = () => {
             return;
           }
           const batchId = crypto.randomUUID();
+          const jobKws  = def.oneRun
+            ? [scraperKws.map((kw) => kw.keyword)]
+            : scraperKws.map((kw) => kw.keyword);
           const results = await Promise.allSettled(
-            scraperKws.map((kw) => fireScraper(def, def.buildPayload(formValues, kw.keyword, runDate), batchId))
+            jobKws.map((kw) => fireScraper(def, def.buildPayload(formValues, kw, runDate), batchId))
           );
           const succeeded = results.filter((r) => r.status === "fulfilled");
           if (succeeded.length > 0)
@@ -843,10 +849,10 @@ const Scraping = () => {
               error: null,
             });
           showToast(
-            succeeded.length === scraperKws.length
+            succeeded.length === jobKws.length
               ? `${def.name}: ${succeeded.length} job${succeeded.length !== 1 ? "s" : ""} queued!`
-              : `${def.name}: ${succeeded.length}/${scraperKws.length} queued (${scraperKws.length - succeeded.length} failed)`,
-            succeeded.length === 0 ? "error" : succeeded.length < scraperKws.length ? "warning" : "success"
+              : `${def.name}: ${succeeded.length}/${jobKws.length} queued (${jobKws.length - succeeded.length} failed)`,
+            succeeded.length === 0 ? "error" : succeeded.length < jobKws.length ? "warning" : "success"
           );
           addNotification({
             title:   `${def.name} started`,
@@ -864,6 +870,9 @@ const Scraping = () => {
             fbSelectedGroups.forEach((grp) =>
               getSelectedKwObjects("facebook").forEach((kw) => jobs.push({ def, kw, grp }))
             );
+          } else if (def.oneRun) {
+            const kws = getSelectedKwObjects(def.key).map((kw) => kw.keyword);
+            if (kws.length > 0) jobs.push({ def, kw: { keyword: kws }, grp: null });
           } else {
             getSelectedKwObjects(def.key).forEach((kw) => jobs.push({ def, kw, grp: null }));
           }
@@ -903,7 +912,7 @@ const Scraping = () => {
         if (queued > 0)
           addNotification({
             title:   `${queued} job${queued !== 1 ? "s" : ""} started`,
-            message: `Running ${enabled.length} scrapers across ${jobs.length} keyword combinations`,
+            message: `Running ${enabled.length} scrapers in ${jobs.length} job${jobs.length !== 1 ? "s" : ""}`,
             type:    "info",
           });
         closeModal();
@@ -1294,7 +1303,7 @@ const Scraping = () => {
                   key={field.id} fullWidth label={field.label} type={field.type}
                   value={formValues[field.id] ?? ""} required={field.required}
                   placeholder={field.placeholder}
-                  inputProps={field.type === "number" ? { min: 1 } : undefined}
+                  inputProps={field.type === "number" ? { min: 1, max: field.max } : undefined}
                   onChange={(e) =>
                     setFormValues((prev) => ({ ...prev, [field.id]: e.target.value }))
                   }
@@ -1447,7 +1456,7 @@ const Scraping = () => {
 
           {autoSinceOn && (
             <Typography variant="caption" sx={{ color: C.textMuted, display: "block", mt: 1 }}>
-              Google News only collects articles published since each keyword's last scrape (at most 5 days back).
+              Google News only collects articles published since each keyword's last scrape (at most 5 days back), newest first, up to 25 per keyword.
             </Typography>
           )}
 

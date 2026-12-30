@@ -36,6 +36,7 @@ BASE_URL         = "https://scrappa.co/api/google/news"
 MAX_PAGES        = 50
 MAX_CONSEC_EMPTY = 3
 PAGE_SIZE        = 25
+MAX_PER_KEYWORD  = 25   # hard cap for every run: only the newest 25 articles of a keyword
 DEFAULT_SORT     = 1    # 1 = latest
 DEFAULT_COUNTRY  = ""   # worldwide
 DEFAULT_LANGUAGE = "en"
@@ -174,8 +175,13 @@ def _scrape_keyword(
     sort:       int,
     scraped_at: str,
     cutoff:     datetime | None = None,
+    skip_urls:  set | None = None,
 ) -> tuple[list, int]:
     """
+    skip_urls: links to ignore (already sent to Teams, or already collected for
+    another keyword). Skipped here rather than afterwards so they don't use up
+    the keyword's max_r places.
+
     cutoff: only articles published at/after this time are kept (the keyword's
     last scrape, see services/google_news_state). Results come newest first,
     so paging stops at the first page whose dated articles are all older.
@@ -197,6 +203,8 @@ def _scrape_keyword(
     global_pos       = 0
     consecutive_zero = 0
     seen_raw: set[str] = set()   # links already returned for this keyword
+    taken: set[str]    = set(skip_urls or ())   # links that must not be collected (again)
+    skipped          = 0
 
     while not _full() and page <= MAX_PAGES:
         logger.info("  Fetching page %d …", page)
@@ -239,6 +247,12 @@ def _scrape_keyword(
                         continue   # published before the last scrape
             stories_text = " ".join(s.get("title", "") for s in (raw.get("stories") or []))
             if _all_words_present(keyword, raw.get("title", ""), raw.get("snippet", ""), stories_text):
+                url = raw.get("link") or raw.get("url") or ""
+                if url:
+                    if url in taken:
+                        skipped += 1
+                        continue
+                    taken.add(url)
                 collected.append(_normalise(raw, global_pos, keyword, scraped_at))
                 new_count += 1
                 if _full():
@@ -261,6 +275,9 @@ def _scrape_keyword(
         page += 1
         time.sleep(0.5)
 
+    if skipped:
+        logger.info("  %r: skipped %d article(s) already sent to Teams or already collected",
+                    keyword, skipped)
     return collected, n_requests
 
 
@@ -269,7 +286,9 @@ def run_google_news(keywords: List[str], max_results: int | None = 50,
     """
     Entry point called by _run_scraper in main.py.
     Same interface as the old apify_google_news.run_google_news,
-    extended with max_results (None = no limit per keyword).
+    extended with max_results: article budget for the whole run, shared equally
+    between the keywords. No keyword ever gets more than MAX_PER_KEYWORD
+    (None = MAX_PER_KEYWORD for each).
     """
     api_key    = _get_api_key()
     run_started = datetime.now(tz=timezone.utc)
@@ -292,7 +311,9 @@ def run_google_news(keywords: List[str], max_results: int | None = 50,
         raise RuntimeError("Google News: no keywords to search")
 
     # Ceil (not floor) so every keyword gets a fair share of max_results.
-    per_kw = None if max_results is None else max(1, -(-max_results // len(keywords)))
+    per_kw = MAX_PER_KEYWORD
+    if max_results is not None:
+        per_kw = min(per_kw, max(1, -(-max_results // len(keywords))))
 
     # "Last scraped" date per keyword, shared by the manual run, the Teams
     # scheduler and the Generate Newsletters button. Needs the DB; without it
@@ -319,12 +340,14 @@ def run_google_news(keywords: List[str], max_results: int | None = 50,
     keyword_errors: dict[str, str] = {}
 
     for i, kw in enumerate(keywords):
-        logger.info("Google News [Scrappa]: keyword %d/%d=%r max=%s", i + 1, len(keywords), kw,
-                    per_kw if per_kw is not None else "no limit")
+        logger.info("Google News [Scrappa]: keyword %d/%d=%r max=%d", i + 1, len(keywords), kw, per_kw)
         try:
             articles, reqs = _scrape_keyword(
                 api_key, kw, per_kw, lang, country, sort, scraped_at,
                 cutoff=cutoffs.get(kw),
+                # Links an earlier run delivered to Teams (e.g. a story Google
+                # re-dates), and links another keyword of this run already has.
+                skip_urls=delivered | seen_urls,
             )
         except FatalScrappaError as exc:
             # Every remaining keyword would fail identically — stop, but keep
@@ -343,27 +366,9 @@ def run_google_news(keywords: List[str], max_results: int | None = 50,
 
         total_requests += reqs
 
-        # Safety net: drop links an earlier run already delivered to Teams
-        # (e.g. a story Google re-dates, or an article without a readable date).
-        if delivered and articles:
-            before = len(articles)
-            articles = [a for a in articles
-                        if (a.get("google_news_url") or a.get("url") or "") not in delivered]
-            if len(articles) < before:
-                logger.info("Google News: %r — skipped %d article(s) already sent to Teams earlier",
-                            kw, before - len(articles))
-
-        added = 0
-        for a in articles:
-            url = a.get("google_news_url") or a.get("url") or ""
-            if url and url not in seen_urls:
-                seen_urls.add(url)
-                all_articles.append(a)
-                added += 1
-            elif not url:
-                all_articles.append(a)
-                added += 1
-        keyword_stats[kw] = added
+        all_articles.extend(articles)
+        seen_urls.update(a["url"] for a in articles if a.get("url"))
+        keyword_stats[kw] = len(articles)
 
     empty_kws = [k for k, n in keyword_stats.items() if n == 0 and k not in keyword_errors]
     logger.info(

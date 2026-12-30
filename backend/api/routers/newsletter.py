@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from database import get_db
+from scrapers.scrappa_google_news import MAX_PER_KEYWORD as MAX_PER_KEYWORD_LIMIT
 
 logger = logging.getLogger("newsletter")
 router = APIRouter(tags=["Newsletter"])
@@ -495,23 +496,21 @@ def get_newsletter_mailchimp_report(
 # ── Auto-scrape Google News (unauthenticated, for MS Teams scheduler) ─────────
 
 
-def _auto_scrape_max_results(keyword_count: int) -> int | None:
+def _auto_scrape_max_results(keyword_count: int) -> int:
     """
-    Article budget for a newsletter run. Default: None = no limit, every
-    matching article Google News returns for each keyword is collected.
-    An optional per-keyword cap can still be set with
-    GOOGLE_NEWS_AUTO_PER_KEYWORD in .env (unset, empty or 0 = no limit).
+    Article budget for a scheduler run: MAX_PER_KEYWORD_LIMIT per keyword.
+    GOOGLE_NEWS_AUTO_PER_KEYWORD in .env can lower it (unset, empty, 0 or a
+    higher number = the maximum).
     """
-    import os
     raw = os.environ.get("GOOGLE_NEWS_AUTO_PER_KEYWORD", "").strip()
     try:
         per_kw = int(raw) if raw else 0
     except ValueError:
-        logger.warning("Ignoring invalid GOOGLE_NEWS_AUTO_PER_KEYWORD=%r (no limit)", raw)
+        logger.warning("Ignoring invalid GOOGLE_NEWS_AUTO_PER_KEYWORD=%r (using %d)", raw, MAX_PER_KEYWORD_LIMIT)
         per_kw = 0
     if per_kw <= 0:
-        return None
-    return per_kw * max(1, keyword_count)
+        per_kw = MAX_PER_KEYWORD_LIMIT
+    return min(per_kw, MAX_PER_KEYWORD_LIMIT) * max(1, keyword_count)
 
 
 def _run_auto_scrape(task_id: str, keywords: list[str], max_results: int | None = None,
@@ -611,11 +610,6 @@ def _pool_keywords(db: Session, pool: str) -> list[str]:
     return keywords
 
 
-# Highest per-keyword limit the popup accepts: the scraper's 50-page safety stop
-# × 25 results per page.
-MAX_PER_KEYWORD_LIMIT = 1250
-
-
 def _start_google_news_run(background_tasks: BackgroundTasks, db: Session, trigger: str,
                            per_keyword_limit: int | None = None) -> dict:
     """
@@ -639,8 +633,8 @@ def _start_google_news_run(background_tasks: BackgroundTasks, db: Session, trigg
 
     if trigger == "manual":
         # The popup's "Articles per keyword" is the only control for this
-        # button (empty = no limit); GOOGLE_NEWS_AUTO_PER_KEYWORD is ignored.
-        max_results = per_keyword_limit * len(keywords) if per_keyword_limit else None
+        # button (empty = the maximum); GOOGLE_NEWS_AUTO_PER_KEYWORD is ignored.
+        max_results = (per_keyword_limit or MAX_PER_KEYWORD_LIMIT) * len(keywords)
     else:
         max_results = _auto_scrape_max_results(len(keywords))
     logger.info("Google News run (%s, pool=%s): %d keywords, max_results=%s: %s",
@@ -687,8 +681,8 @@ def _start_google_news_run(background_tasks: BackgroundTasks, db: Session, trigg
         "keywords": keywords,
         "keyword_count": len(keywords),
         "max_results": max_results,
-        # Effective per-keyword cap for this run; None = no limit.
-        "per_keyword_limit": (max_results // len(keywords)) if max_results else None,
+        # Effective per-keyword cap for this run.
+        "per_keyword_limit": max_results // len(keywords),
     }
 
 
@@ -702,7 +696,7 @@ def auto_scrape_google_news(background_tasks: BackgroundTasks, db: Session = Dep
 
 
 class _GenerateBody(BaseModel):
-    # Articles per keyword for this run; None / missing = no limit.
+    # Articles per keyword for this run; None / missing = the maximum (25).
     per_keyword_limit: Optional[int] = None
 
 
@@ -739,7 +733,7 @@ def generate_newsletters_manual(
     limit = body.per_keyword_limit if body else None
     if limit is not None and not (1 <= limit <= MAX_PER_KEYWORD_LIMIT):
         raise HTTPException(
-            400, f"Articles per keyword must be between 1 and {MAX_PER_KEYWORD_LIMIT}, or empty for no limit"
+            400, f"Articles per keyword must be between 1 and {MAX_PER_KEYWORD_LIMIT}, or empty for {MAX_PER_KEYWORD_LIMIT}"
         )
 
     return _start_google_news_run(background_tasks, db, "manual", per_keyword_limit=limit)
